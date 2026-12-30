@@ -1,5 +1,9 @@
 # Third-party notices
 
+The project's own code is licensed under the MIT + NO CLAUDE License
+(MITNC-1.0); see [`LICENSE`](LICENSE). Third-party components remain under
+their own licenses and are not relicensed by that change.
+
 ## semver 7.8.6
 
 - Location in this repository: `vendor/semver/`

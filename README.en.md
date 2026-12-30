@@ -1,7 +1,7 @@
 # Upgrade Guard (dsh-upgrade-guard)
 
 [![Test](https://github.com/dpz945/dsh-upgrade-guard/actions/workflows/test.yml/badge.svg)](https://github.com/dpz945/dsh-upgrade-guard/actions/workflows/test.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
 English | [简体中文](README.md)
 
@@ -110,4 +110,8 @@ Issues and pull requests are welcome. Please run the test command above before s
 
 ## License
 
-This project is licensed under the [MIT License](LICENSE). The vendored `semver` package uses the ISC License; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [vendor/semver/LICENSE](vendor/semver/LICENSE).
+Starting with **v2.0.0**, this project is licensed under the **MIT + NO CLAUDE License (MITNC-1.0, `SPDX-License-Identifier: LicenseRef-MITNC-1.0`)**. The full text is in [LICENSE](LICENSE). It keeps MIT-style terms while explicitly excluding **Anthropic, PBC** and its affiliates, personnel and contractors acting on its behalf, and crawlers, models, products and services it operates; it also reserves the corresponding text and data mining rights. The license text is taken from the frozen `v1.0` release of [the-shop/mitnc](https://github.com/the-shop/mitnc), with only the copyright line changed.
+
+> MITNC-1.0 is a **source-available** license, not an OSI-approved open source license and not FSF Free Software; because it excludes a specific organization from the grant, GitHub may classify it as `Other` / a custom license. The previously published **v1.0.0** tag and release remain available under the MIT License, and rights already granted under MIT are not revoked by this change. For non-excluded parties, copying, modification, redistribution and commercial use are still permitted under the license terms. This is not legal advice.
+
+The vendored `semver` package remains under the ISC License and is not relicensed by this change; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [vendor/semver/LICENSE](vendor/semver/LICENSE).

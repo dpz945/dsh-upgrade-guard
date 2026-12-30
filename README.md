@@ -1,7 +1,7 @@
 # 升级护航（dsh-upgrade-guard）
 
 [![测试](https://github.com/dpz945/dsh-upgrade-guard/actions/workflows/test.yml/badge.svg)](https://github.com/dpz945/dsh-upgrade-guard/actions/workflows/test.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
 [简体中文](README.md) | [English](README.en.md)
 
@@ -110,7 +110,11 @@ node --test tests/host.test.mjs
 
 ## 许可证
 
-本项目使用 [MIT License](LICENSE)。随包分发的 `semver` 使用 ISC License，详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 和 [vendor/semver/LICENSE](vendor/semver/LICENSE)。
+从 **v2.0.0** 起，本项目使用 **MIT + NO CLAUDE License（MITNC-1.0，`SPDX-License-Identifier: LicenseRef-MITNC-1.0`）**，完整文本见 [LICENSE](LICENSE)。它在 MIT 风格条款的基础上，明确排除 **Anthropic, PBC** 及其关联方、代表其行事的员工/承包商，以及由其运营的爬虫、模型、产品和服务；同时保留相应的文本与数据挖掘权利。许可证文本取自 [the-shop/mitnc](https://github.com/the-shop/mitnc) 的冻结版本 `v1.0`，仅替换了版权行。
+
+> MITNC-1.0 是 **source-available（源代码可获取）** 许可证，不是 OSI 认证的开源许可证，也不是 FSF 自由软件；由于它对特定组织排除授权，GitHub 可能将其显示为 `Other` / 自定义许可证。此前发布的 **v1.0.0** 标签及 Release 仍按 MIT 许可提供，已经获得的 MIT 授权不会因本次变更而撤销。对非排除方，复制、修改、再分发和商业使用等仍按许可证条款允许。本说明不是法律意见。
+
+随包分发的 `semver` 仍使用 ISC License，不受本项目许可证变更影响；详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 和 [vendor/semver/LICENSE](vendor/semver/LICENSE)。
 
 ## English
 
