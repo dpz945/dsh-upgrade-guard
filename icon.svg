@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36">
+  <defs>
+    <linearGradient id="guard-shield" x1="7" y1="4" x2="29" y2="32" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#4F7FB2"/>
+      <stop offset="1" stop-color="#2F8A82"/>
+    </linearGradient>
+  </defs>
+  <path d="M18 3.2 30.2 7.7v8.5c0 7.6-4.9 13.1-12.2 16.4C10.7 29.3 5.8 23.8 5.8 16.2V7.7L18 3.2Z" fill="url(#guard-shield)"/>
+  <path d="M18 24.8V11.2" fill="none" stroke="#F7FBFA" stroke-width="2.6" stroke-linecap="round"/>
+  <path d="m12.6 16.4 5.4-5.4 5.4 5.4" fill="none" stroke="#F7FBFA" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
