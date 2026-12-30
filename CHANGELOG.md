@@ -26,7 +26,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
-- Changed the project license from MIT to the **MIT + NO CLAUDE License (MITNC-1.0, `LicenseRef-MITNC-1.0`)** for v2.0.0 and later. The previously published v1.0.0 tag and release remain under the MIT License.
+- Changed the project license from MIT to the **MIT + NO CLAUDE License (MITNC-1.0, `LicenseRef-MITNC-1.0`)** for v2.0.0 and later. The v1.0.0 tag and its commit remain under the MIT License. The v1.0.0 and v2.0.0 GitHub Releases were later moved to draft; their tags remain available.
 - Bumped the package version to 2.0.0 and changed npm license metadata to `SEE LICENSE IN LICENSE`.
 - Updated the Chinese and English README license sections and the third-party notice to distinguish the project license from the unchanged ISC-licensed vendored `semver`.
 
@@ -44,6 +44,6 @@ All notable changes to this project are documented here. The format follows
 - English and Simplified Chinese interface and report text, MIT license and vendored `semver` 7.8.6 under its ISC license.
 - Host unit tests and GitHub Actions CI on Node.js 22 and 24.
 
-[1.0.0]: https://github.com/dpz945/dsh-upgrade-guard/releases/tag/v1.0.0
-[2.0.0]: https://github.com/dpz945/dsh-upgrade-guard/releases/tag/v2.0.0
+[1.0.0]: https://github.com/dpz945/dsh-upgrade-guard/tree/v1.0.0
+[2.0.0]: https://github.com/dpz945/dsh-upgrade-guard/tree/v2.0.0
 [2.1.0]: https://github.com/dpz945/dsh-upgrade-guard/releases/tag/v2.1.0
