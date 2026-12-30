@@ -8,13 +8,81 @@ window.__ModuleLoader__.load({
     const SELF_NAME = 'dsh-upgrade-guard'
     const TARGET_PHASES = new Set(['available', 'downloading', 'verifying', 'ready', 'installing'])
     const ACTIVE_PHASES = new Set(['checking', 'downloading', 'verifying', 'installing'])
+    const REPORT_FILTERS = ['all', 'conflict', 'pending', 'closed']
+    const STOP_POLICY_OPTIONS = ['strict', 'conflicts', 'conflicts-and-undeclared']
+
+    // Shared between the sidebar badge and the page. Both read the same last report.
+    const guardStore = {
+      report: null,
+      official: null,
+      officialKnown: false,
+      listeners: new Set(),
+      reset() {
+        this.report = null
+        this.official = null
+        this.officialKnown = false
+        this.emit()
+      },
+      subscribe(listener) {
+        this.listeners.add(listener)
+        return () => this.listeners.delete(listener)
+      },
+      emit() {
+        for (const listener of Array.from(this.listeners)) {
+          try {
+            listener()
+          } catch {
+            // A stale subscriber must never break the other subscribers.
+          }
+        }
+      },
+      setReport(report) {
+        if (!report || typeof report !== 'object') return
+        const previous = this.report
+        if (
+          previous &&
+          typeof previous.generatedAt === 'string' &&
+          typeof report.generatedAt === 'string' &&
+          report.generatedAt < previous.generatedAt
+        ) return
+        this.report = report
+        this.emit()
+      },
+      setOfficial(official) {
+        this.official = official
+        this.officialKnown = true
+        this.emit()
+      },
+    }
+
+    function useGuardStore(ctx) {
+      const [, refresh] = React.useReducer((value) => value + 1, 0)
+      React.useEffect(() => {
+        const offStore = guardStore.subscribe(refresh)
+        let offLocale = null
+        try {
+          if (ctx && ctx.locale && typeof ctx.locale.subscribe === 'function') {
+            offLocale = ctx.locale.subscribe(() => refresh())
+          }
+        } catch {
+          offLocale = null
+        }
+        return () => {
+          offStore()
+          if (typeof offLocale === 'function') offLocale()
+        }
+      }, [ctx])
+      return guardStore
+    }
 
     const DICTS = {
       zh: {
         'app.title': '升级护航',
-        'app.subtitle': '升级 DSH 前先核验本机插件，统一停用第三方插件，再交给官方更新器完成升级。',
+        'app.subtitle': '升级 DSH 前先核验本机插件，按停止策略与信任名单处理第三方插件，再交给官方更新器完成升级。',
         'action.refresh': '重新核验',
-        'action.copyReport': '复制报告',
+        'action.copyReport': '复制脱敏报告',
+        'action.settings': '停止策略',
+        'action.repair': '升级后修复（{count}）',
         'action.stopOnly': '仅停止插件',
         'action.stopAndUpgrade': '停止插件并升级',
         'action.openUpdater': '打开官方升级器',
@@ -35,7 +103,7 @@ window.__ModuleLoader__.load({
         'console.current': '当前版本',
         'console.target': '目标版本',
         'console.targetUnknown': '等待官方更新器',
-        'console.hintOneClick': '一键操作会先停用所有第三方插件并再次核验，确认生效后才打开 DSH 官方升级器；升级确认与安装由官方更新器负责。如果取消升级或没有可用更新，已停用的插件会保持停用，可在本页手动恢复。',
+        'console.hintOneClick': '一键操作会按当前停止策略与信任名单停用所选第三方插件并再次核验，确认无停用失败或意外保留后才打开 DSH 官方升级器；被策略或信任保留的运行项会标注风险。升级确认与安装由官方更新器负责。如果取消升级或没有可用更新，已停用的插件会保持停用，可在本页手动恢复。',
         'console.hintNoDesktop': '当前窗口未检测到 DSH 桌面升级器。你仍可核验并停用插件；要一键升级，请在 DeepSeek Harness 桌面应用中打开此页。',
         'console.hintPendingRestore': '有 {count} 个插件此前被停用。恢复时会再次核验，只启用声明兼容当前 DSH 的插件；不兼容或无法核验的会保持停用，因此实际恢复数量可能少于 {count}。',
         'console.hintTarget': '可先点“检查更新”获取目标版本，也可以直接一键停止插件并交给官方更新器检查。',
@@ -89,7 +157,16 @@ window.__ModuleLoader__.load({
         'plugin.state.unknown': '无法确认',
         'plugin.state.error': '管理错误',
         'plugin.state.notChecked': '未指定目标',
-        'plugin.undeclaredNote': '未声明 DSH 版本限制，按兼容记录；升级前仍会统一停用。',
+        'plugin.undeclaredNote': '未声明 DSH 版本限制，按兼容记录；是否在升级前停用由当前停止策略决定。',
+        'plugin.plan.keepTrusted': '信任名单保留',
+        'plugin.plan.keepPolicy': '按策略保留',
+        'plugin.plan.repairFailed': '修复失败',
+        'plugin.trustedNote': '你在信任名单中保留了这个插件；它不会在升级前被自动停用，升级风险需你确认。',
+        'plugin.policyNote': '当前停止策略保留了它；它的声明存在冲突或无法确认，升级风险需你确认。',
+        'plugin.stopOne': '仅停用',
+        'plugin.stopOneAnyway': '仍要停用',
+        'plugin.workingStopOne': '停用中…',
+        'plugin.repairFailedNote': '修复失败：{reason}',
         'plugin.managerAcceptedNote': '当前由版本豁免或运行中的管理器放行，但插件声明并未满足当前版本。',
         'plugin.requires': '需要',
         'plugin.invalidRange': '版本范围为空或无效',
@@ -115,17 +192,79 @@ window.__ModuleLoader__.load({
         'error.network': '网络请求失败，请确认 DSH 仍在运行后重试。',
         'error.updater': '未能打开官方升级器：{message}',
         'error.updaterAfterStop': '插件已停用，但未能打开官方升级器：{message}。可以再次点击升级按钮重试。',
-        'error.copy': '无法复制报告，请直接打开报告文件。',
+        'error.copy': '无法复制脱敏报告，请直接打开报告文件。',
         'error.stopBlocked': '有插件未能停用，或无法确认停用已经生效，因此没有打开官方升级器。请查看下方报告后重试。',
         'notice.stoppedOnly': '已停用 {count} 个插件。',
         'notice.stoppedRestart': '其中 {count} 个将在 DSH 重启后生效。',
         'notice.nothingToStop': '没有需要停用的第三方插件。',
-        'notice.nothingToStopOpening': '本机第三方插件均已停止，正在打开 DSH 官方升级器…',
+        'notice.nothingToStopOpening': '没有需要停用的第三方插件，正在打开 DSH 官方升级器…',
         'notice.stopPartial': '已停用 {stopped} 个插件，另有 {failed} 个未能停用。请查看报告后重试。',
         'notice.openingUpdater': '正在打开 DSH 官方升级器…',
         'notice.officialOpened': '已打开 DSH 官方升级窗口，请按官方提示确认升级。',
         'notice.officialReturned': '已从官方更新窗口返回。若未完成升级，已停用的插件会保持停用，可在此页恢复声明兼容插件；当前状态以 DSH 官方更新器为准。',
-        'notice.copied': '报告已复制到剪贴板。',
+        'notice.copied': '脱敏报告已复制到剪贴板（本机路径已替换）。',
+        'notice.stoppedOne': '已停用 {name}。',
+        'notice.stoppedOneRestart': '它将在 DSH 重启后停止运行。',
+        'notice.stopOneNothing': '插件 {name} 当前无需停用。',
+        'notice.stopOneFailed': '未能停用 {name}：{reason}',
+        'notice.settingsSaved': '停止策略与信任名单已保存，并已重新核验。',
+        'notice.repairPartial': '已更新 {updated} 个插件，另有 {failed} 个未能更新或打开。',
+        'notice.repairFailed': '修复未完成：{failed} 个插件未能更新或打开。',
+        'notice.repairDone': '已更新 {updated} 个插件，并打开 {opened} 个。',
+        'notice.repairRestart': '其中 {count} 个将在 DSH 重启后生效。',
+        'notice.repairNothing': '没有可更新的兼容版本。',
+        'report.filterLabel': '筛选升级前核验报告',
+        'report.filter.all': '全部',
+        'report.filter.conflict': '冲突',
+        'report.filter.pending': '待恢复',
+        'report.filter.closed': '已关闭',
+        'report.filter.empty': '没有符合当前筛选条件的插件。',
+        'report.keptNote': '按策略或信任保留 {count} 个运行中的第三方插件，其中 {trusted} 个来自信任名单；它们没有在升级前被统一停用，相关风险需你确认。',
+        'settings.eyebrow': '升级前停止规则',
+        'settings.title': '停止策略与信任名单',
+        'settings.subtitle': '决定“仅停止插件”和“停止插件并升级”会自动停用哪些本机第三方插件。升级护航自身始终保留运行。',
+        'settings.close': '关闭停止策略窗口',
+        'settings.policyTitle': '自动停止策略',
+        'settings.policy.strict.title': '全部第三方插件（严格）',
+        'settings.policy.strict.desc': '默认。升级前停用全部正在运行或已启用的第三方插件，升级后仅恢复声明兼容项。',
+        'settings.policy.conflicts.title': '仅冲突与异常',
+        'settings.policy.conflicts.desc': '只停用当前或目标声明不兼容、无法确认、读取错误或运行行失败的插件；声明兼容项与未声明项继续运行。',
+        'settings.policy.conflicts-and-undeclared.title': '仅保留明确兼容',
+        'settings.policy.conflicts-and-undeclared.desc': '停用声明冲突、运行异常以及未声明 DSH 版本限制的插件；仅保留当前和目标版本都明确声明兼容的插件。',
+        'settings.trustTitle': '信任名单（覆盖策略）',
+        'settings.trustDesc': '勾选的本机第三方插件不会在自动停用中被停用。你仍可在报告行中点击“仍要停用”。',
+        'settings.trustEmpty': '没有可加入信任名单的本机第三方插件。',
+        'settings.trustRisk': '存在冲突或无法确认',
+        'settings.warn': '被策略或信任名单保留的插件会继续运行；若其声明不兼容或无法确认，升级风险不会由升级护航隔离。',
+        'settings.note': '保存后立即重新核验。信任名单只影响升级前停用，不会让不兼容的插件绕过插件管理器的加载限制。',
+        'settings.save': '保存并重新核验',
+        'settings.saving': '正在保存停止策略并重新核验…',
+        'repair.eyebrow': '升级后修复',
+        'repair.title': '更新并恢复已关闭插件',
+        'repair.subtitle': '为已关闭的本机第三方插件检查插件源的新版本。只选择比已安装版本更新、声明兼容当前 DSH 且未废弃的版本；更新成功后再打开。',
+        'repair.close': '关闭修复窗口',
+        'repair.checking': '正在查询可用版本…',
+        'repair.checkingDetail': '查询插件版本需要连接插件注册源，可能需要几秒钟。',
+        'repair.checkBusy': '正在查询已关闭插件的可用版本，请稍候。',
+        'repair.recheck': '重新检查更新',
+        'repair.workingRepair': '正在更新并打开插件…',
+        'repair.workingOne': '正在处理 {name}…',
+        'repair.updateAll': '更新全部可更新项（{count}）',
+        'repair.updateOne': '更新至 v{version} 并打开',
+        'repair.updateOneNoVersion': '更新并打开',
+        'repair.summary': '已关闭 {closed} 个本机第三方插件；发现 {available} 个可更新版本。',
+        'repair.note': '更新与打开由 DSH 插件管理器执行。被拒绝、已废弃或声明不兼容的版本不会成为候选；失败项保持关闭并显示原因。',
+        'repair.empty': '没有已关闭的本机第三方插件需要修复。',
+        'repair.status.updateAvailable': '可更新至 v{version}',
+        'repair.status.upToDate': '已是最新兼容版本',
+        'repair.status.blocked': '较新版本不可用',
+        'repair.status.unavailable': '无法检查更新',
+        'repair.status.error': '检查更新失败',
+        'repair.installed': '已安装 v{version}',
+        'repair.latestBlocked': '最新版本 v{latest} 声明不兼容或已废弃，未提供更新。',
+        'repair.reasonUnavailable': '插件源不提供版本信息，或该插件不可通过此处更新。',
+        'repair.reasonError': '查询失败：{reason}',
+        'badge.label': '升级护航：{count} 项需要关注',
         'notice.restoreRestored': '已恢复 {count} 个插件。',
         'notice.restoreRestart': '其中 {count} 个将在重启后生效。',
         'notice.restoreSkipped': '{count} 个插件因声明不兼容或无法核验而保持停用。',
@@ -157,15 +296,17 @@ window.__ModuleLoader__.load({
         'footer.reportPath': '最新报告',
         'footer.methodology': '判定口径',
         'footer.method1': '兼容性按 package.json 的 engines.dsh 判定；没有该字段时，才检查所有 @deepseek-ai/dsh 与 @deepseek-ai/dsh-* 的 peerDependencies。',
-        'footer.method2': '“兼容”只表示版本声明接受目标 DSH，不代表插件已适配所有运行时 API。因此本插件在升级前统一停用第三方插件，升级后也只恢复声明兼容的插件。',
+        'footer.method2': '“兼容”只表示版本声明接受目标 DSH，不代表插件已适配所有运行时 API。因此默认严格策略会在升级前停用全部第三方插件，升级后也只恢复声明兼容的插件；若选择其他策略或信任名单，被保留项会标注升级风险。',
         'footer.method3': '停用插件只修改当前配置档案的选择，不卸载插件，也不删除数据；安装与最终确认由官方更新器负责。',
         'footer.generated': '生成于 {time} · 本地报告，未上传任何数据',
       },
       en: {
         'app.title': 'Upgrade Guard',
-        'app.subtitle': 'Check local plugins before upgrading DSH, stop third-party plugins together, then hand the upgrade to the official updater.',
+        'app.subtitle': 'Check local plugins before upgrading DSH, handle third-party plugins with your stop policy and trust list, then hand the upgrade to the official updater.',
         'action.refresh': 'Check again',
-        'action.copyReport': 'Copy report',
+        'action.copyReport': 'Copy redacted report',
+        'action.settings': 'Stop policy',
+        'action.repair': 'Post-upgrade repair ({count})',
         'action.stopOnly': 'Stop plugins only',
         'action.stopAndUpgrade': 'Stop plugins and upgrade',
         'action.openUpdater': 'Open official updater',
@@ -186,7 +327,7 @@ window.__ModuleLoader__.load({
         'console.current': 'Current version',
         'console.target': 'Target version',
         'console.targetUnknown': 'Waiting for the official updater',
-        'console.hintOneClick': 'The one-click action stops every third-party plugin, checks that the stop took effect, then opens the official DSH updater. Confirmation and installation stay with the official updater. If you cancel the upgrade or no update is available, the stopped plugins stay disabled until you restore them here.',
+        'console.hintOneClick': 'The one-click action stops the third-party plugins selected by your current stop policy and trust list, then checks again. It opens the official DSH updater only when no requested stop failed and no plugin was unexpectedly left running; items deliberately kept by policy or trust remain flagged as a risk. Confirmation and installation stay with the official updater. If you cancel the upgrade or no update is available, stopped plugins stay disabled until you restore them here.',
         'console.hintNoDesktop': 'This window is not connected to the DSH Desktop updater. You can still check and stop plugins here; open this page in the DeepSeek Harness desktop app to run the one-click upgrade.',
         'console.hintPendingRestore': '{count} plugin(s) were stopped earlier. Restore checks them again and re-enables only plugins whose declarations accept the current DSH; incompatible or unverifiable plugins stay stopped, so fewer than {count} may come back.',
         'console.hintTarget': 'Use “Check for updates” to learn the target version first, or go straight to stopping plugins and letting the official updater check.',
@@ -240,7 +381,16 @@ window.__ModuleLoader__.load({
         'plugin.state.unknown': 'Unconfirmed',
         'plugin.state.error': 'Management error',
         'plugin.state.notChecked': 'No target yet',
-        'plugin.undeclaredNote': 'No DSH version restriction declared; recorded as compatible, but it will still be stopped before upgrading.',
+        'plugin.undeclaredNote': 'No DSH version restriction declared; recorded as compatible. Whether it is stopped before upgrading depends on the current stop policy.',
+        'plugin.plan.keepTrusted': 'Kept by trust list',
+        'plugin.plan.keepPolicy': 'Kept by policy',
+        'plugin.plan.repairFailed': 'Repair failed',
+        'plugin.trustedNote': 'You kept this plugin on the trust list. It will not be stopped automatically before the upgrade; confirm the upgrade risk yourself.',
+        'plugin.policyNote': 'The current stop policy keeps this plugin running. Its declaration conflicts or cannot be confirmed; confirm the upgrade risk yourself.',
+        'plugin.stopOne': 'Stop only',
+        'plugin.stopOneAnyway': 'Stop anyway',
+        'plugin.workingStopOne': 'Stopping…',
+        'plugin.repairFailedNote': 'Repair failed: {reason}',
         'plugin.managerAcceptedNote': 'A version exemption or the running manager accepted this plugin, but its declaration does not meet the current version.',
         'plugin.requires': 'requires',
         'plugin.invalidRange': 'an empty or invalid version range',
@@ -266,17 +416,79 @@ window.__ModuleLoader__.load({
         'error.network': 'The request failed. Confirm DSH is still running, then retry.',
         'error.updater': 'Could not open the official updater: {message}',
         'error.updaterAfterStop': 'Plugins were stopped, but the official updater could not be opened: {message}. Click the upgrade button again to retry.',
-        'error.copy': 'Could not copy the report. Open the report file directly instead.',
+        'error.copy': 'Could not copy the redacted report. Open the report file directly instead.',
         'error.stopBlocked': 'Some plugins were not stopped or their stopped state could not be confirmed, so the official updater was not opened. Review the report and retry.',
         'notice.stoppedOnly': 'Stopped {count} plugin(s).',
         'notice.stoppedRestart': '{count} of them take effect after DSH restarts.',
         'notice.nothingToStop': 'No third-party plugins need stopping.',
-        'notice.nothingToStopOpening': 'All local third-party plugins are stopped. Opening the official DSH updater…',
+        'notice.nothingToStopOpening': 'No third-party plugins need stopping. Opening the official DSH updater…',
         'notice.stopPartial': 'Stopped {stopped} plugin(s); {failed} could not be stopped. Review the report and retry.',
         'notice.openingUpdater': 'Opening the official DSH updater…',
         'notice.officialOpened': 'The official DSH update window is open. Follow its prompts to upgrade.',
         'notice.officialReturned': 'Returned from the official update window. If no upgrade completed, stopped plugins stay disabled and can be restored here; the official updater remains authoritative for its status.',
-        'notice.copied': 'Report copied to the clipboard.',
+        'notice.copied': 'Redacted report copied to the clipboard (local paths replaced).',
+        'notice.stoppedOne': 'Stopped {name}.',
+        'notice.stoppedOneRestart': 'It will stop running after DSH restarts.',
+        'notice.stopOneNothing': '{name} does not need to be stopped right now.',
+        'notice.stopOneFailed': 'Could not stop {name}: {reason}',
+        'notice.settingsSaved': 'Stop policy and trust list saved, and the report was rechecked.',
+        'notice.repairPartial': 'Updated {updated} plugin(s); {failed} did not finish updating or opening.',
+        'notice.repairFailed': 'Repair did not complete: {failed} plugin(s) could not be updated or opened.',
+        'notice.repairDone': 'Updated {updated} plugin(s) and opened {opened}.',
+        'notice.repairRestart': '{count} of them will take effect after DSH restarts.',
+        'notice.repairNothing': 'No compatible updates were available.',
+        'report.filterLabel': 'Filter pre-upgrade check report',
+        'report.filter.all': 'All',
+        'report.filter.conflict': 'Conflicts',
+        'report.filter.pending': 'Pending restore',
+        'report.filter.closed': 'Disabled',
+        'report.filter.empty': 'No plugins match this filter.',
+        'report.keptNote': '{count} running third-party plugin(s) are kept by policy or trust, including {trusted} on the trust list. They were not stopped before the upgrade; confirm the related risks yourself.',
+        'settings.eyebrow': 'Pre-upgrade stop rules',
+        'settings.title': 'Stop policy and trust list',
+        'settings.subtitle': 'Choose which local third-party plugins “Stop only” and “Stop and upgrade” disable automatically. Upgrade Guard itself always stays running.',
+        'settings.close': 'Close stop policy',
+        'settings.policyTitle': 'Automatic stop policy',
+        'settings.policy.strict.title': 'All third-party plugins (strict)',
+        'settings.policy.strict.desc': 'Default. Disable every running or enabled third-party plugin before the upgrade, then restore only declared-compatible items afterwards.',
+        'settings.policy.conflicts.title': 'Conflicts and failures only',
+        'settings.policy.conflicts.desc': 'Stop only plugins whose current or target declaration conflicts, cannot be confirmed, could not be read, or has failed rows. Declared-compatible and undeclared plugins keep running.',
+        'settings.policy.conflicts-and-undeclared.title': 'Only explicitly compatible stay running',
+        'settings.policy.conflicts-and-undeclared.desc': 'Stop conflicts, runtime failures, and plugins with no declared DSH version restriction. Keep only plugins that explicitly declare compatibility with both the current and target version.',
+        'settings.trustTitle': 'Trust list (overrides the policy)',
+        'settings.trustDesc': 'Checked local third-party plugins are never disabled by automatic stops. You can still choose “Stop anyway” on a report row.',
+        'settings.trustEmpty': 'There are no local third-party plugins to add to the trust list.',
+        'settings.trustRisk': 'Conflict or unconfirmed',
+        'settings.warn': 'Plugins kept by policy or trust continue running. If their declaration conflicts or cannot be confirmed, Upgrade Guard does not isolate that upgrade risk.',
+        'settings.note': 'Saving rechecks immediately. The trust list only affects stopping before the upgrade; it does not bypass the plugin manager’s load restrictions for incompatible plugins.',
+        'settings.save': 'Save and recheck',
+        'settings.saving': 'Saving the stop policy and rechecking…',
+        'repair.eyebrow': 'Post-upgrade repair',
+        'repair.title': 'Update and restore disabled plugins',
+        'repair.subtitle': 'Check the plugin registry for newer versions of disabled local third-party plugins. Only versions newer than the installed one, declared compatible with the running DSH, and not deprecated are offered; successfully updated plugins are then opened.',
+        'repair.close': 'Close repair',
+        'repair.checking': 'Checking available versions…',
+        'repair.checkingDetail': 'Checking plugin versions contacts the plugin registry and may take a few seconds.',
+        'repair.checkBusy': 'Checking available versions for disabled plugins…',
+        'repair.recheck': 'Recheck updates',
+        'repair.workingRepair': 'Updating and opening plugins…',
+        'repair.workingOne': 'Working on {name}…',
+        'repair.updateAll': 'Update all available ({count})',
+        'repair.updateOne': 'Update to v{version} and open',
+        'repair.updateOneNoVersion': 'Update and open',
+        'repair.summary': '{closed} disabled local third-party plugin(s); {available} compatible update(s) found.',
+        'repair.note': 'The DSH plugin manager performs updates and opens plugins. Refused, deprecated, or declared-incompatible versions are never candidates; failed items stay disabled and show the reason.',
+        'repair.empty': 'No disabled local third-party plugins need repair.',
+        'repair.status.updateAvailable': 'Update available: v{version}',
+        'repair.status.upToDate': 'Already on the newest compatible version',
+        'repair.status.blocked': 'Newer versions unavailable',
+        'repair.status.unavailable': 'Update check unavailable',
+        'repair.status.error': 'Update check failed',
+        'repair.installed': 'Installed v{version}',
+        'repair.latestBlocked': 'The newest version v{latest} is declared incompatible or deprecated and is not offered.',
+        'repair.reasonUnavailable': 'The plugin registry offers no version information, or this plugin cannot be updated here.',
+        'repair.reasonError': 'Check failed: {reason}',
+        'badge.label': 'Upgrade Guard: {count} item(s) need attention',
         'notice.restoreRestored': 'Restored {count} plugin(s).',
         'notice.restoreRestart': '{count} of them take effect after a restart.',
         'notice.restoreSkipped': '{count} plugin(s) stay stopped because their declarations are incompatible or could not be verified.',
@@ -308,7 +520,7 @@ window.__ModuleLoader__.load({
         'footer.reportPath': 'Latest report',
         'footer.methodology': 'How this is decided',
         'footer.method1': 'Compatibility uses engines.dsh from package.json; only when that field is absent does it check every @deepseek-ai/dsh and @deepseek-ai/dsh-* peerDependency.',
-        'footer.method2': '“Compatible” means the declaration accepts the target DSH, not that the plugin is proven against every runtime API. Every third-party plugin is stopped before upgrading, and only plugins whose declarations accept the new version are restored.',
+        'footer.method2': '“Compatible” means the declaration accepts the target DSH, not that the plugin is proven against every runtime API. The default strict policy therefore stops every third-party plugin before upgrading and restores only declared-compatible plugins afterwards; if you choose another policy or trust list, kept items are flagged as an upgrade risk.',
         'footer.method3': 'Stopping only changes selections in this profile. Nothing is uninstalled or deleted; installation and final confirmation stay with the official updater.',
         'footer.generated': 'Generated {time} · local report, no data uploaded',
       },
@@ -428,6 +640,109 @@ window.__ModuleLoader__.load({
       return typeof official.version === 'string' && official.version ? official.version : null
     }
 
+    function monitorBridge() {
+      try {
+        const desktop = typeof window !== 'undefined' ? window.dshDesktop : null
+        const updates = desktop && desktop.updates ? desktop.updates : null
+        if (!updates || typeof updates.status !== 'function') return null
+        return updates
+      } catch {
+        return null
+      }
+    }
+
+    // Runs at plugin scope, not inside the panel: a lightweight preflight keeps the
+    // sidebar count current even while another main panel is open.
+    function startGuardMonitor(ctx) {
+      const intervalMs = 60000
+      let stopped = false
+      let lastScanKey = null
+      let unsubscribe = null
+      let queue = Promise.resolve()
+
+      const enqueue = (task) => {
+        const next = queue.then(task, task)
+        queue = next.then(() => undefined, () => undefined)
+        return next
+      }
+
+      const refresh = () => enqueue(async () => {
+        if (stopped) return
+        const language = activeLanguage(ctx)
+        const target = officialTargetOf(guardStore.official) || ''
+        const key = `${target}|${language}`
+        try {
+          if (key !== lastScanKey) {
+            // A target appeared or changed: run the same compatibility preflight
+            // that opening the panel performs, then publish the shared report.
+            const data = await apiRequest({
+              action: 'scan',
+              targetVersion: target || undefined,
+              language,
+              archive: false,
+            })
+            if (stopped || !data || !data.report) return
+            guardStore.setReport(data.report)
+            lastScanKey = key
+            return
+          }
+          const data = await apiRequest({
+            action: 'status',
+            targetVersion: target || undefined,
+            language,
+          })
+          if (stopped || !data || !data.report) return
+          guardStore.setReport(data.report)
+        } catch {
+          // Background refresh is best-effort; the panel reports errors explicitly.
+        }
+      })
+
+      const applyOfficial = (state) => {
+        if (stopped || !state || typeof state !== 'object') return
+        const previous = officialTargetOf(guardStore.official) || ''
+        guardStore.setOfficial(state)
+        if ((officialTargetOf(state) || '') !== previous) void refresh()
+      }
+
+      const poll = async () => {
+        if (stopped) return
+        const bridge = monitorBridge()
+        if (bridge) {
+          try {
+            applyOfficial(await bridge.status())
+          } catch {
+            // Keep polling: the desktop preload may still be initializing.
+          }
+        }
+        if (!stopped) void refresh()
+      }
+
+      const bridge = monitorBridge()
+      if (bridge && typeof bridge.subscribe === 'function') {
+        try {
+          unsubscribe = bridge.subscribe(applyOfficial)
+        } catch {
+          unsubscribe = null
+        }
+      }
+      void poll()
+      const timer = setInterval(() => void poll(), intervalMs)
+      return {
+        stop() {
+          stopped = true
+          clearInterval(timer)
+          if (typeof unsubscribe === 'function') {
+            try {
+              unsubscribe()
+            } catch {
+              unsubscribe = null
+            }
+          }
+        },
+      }
+    }
+
     function officialTone(official) {
       if (!official || typeof official.phase !== 'string') return 'idle'
       if (official.phase === 'error') return 'error'
@@ -455,6 +770,31 @@ window.__ModuleLoader__.load({
       )
     }
 
+    function hasDeclaredConflictClient(plugin) {
+      if (!plugin || !plugin.compatibility) return false
+      const current = plugin.compatibility.current || {}
+      const target = plugin.compatibility.target || {}
+      const failedRows = plugin.runtime && Array.isArray(plugin.runtime.failedRows) ? plugin.runtime.failedRows : []
+      return (
+        current.state === 'incompatible' ||
+        current.state === 'error' ||
+        current.state === 'unknown' ||
+        target.state === 'incompatible' ||
+        target.state === 'error' ||
+        target.state === 'unknown' ||
+        failedRows.length > 0
+      )
+    }
+
+    function matchesReportFilter(plugin, filter) {
+      if (filter === 'conflict') return hasDeclaredConflictClient(plugin)
+      if (filter === 'pending') return !!(plugin.recovery && plugin.recovery.pending)
+      if (filter === 'closed') {
+        return plugin.kind === 'third-party' && plugin.plan === 'already-stopped' && !plugin.running
+      }
+      return true
+    }
+
     function stateTone(state) {
       if (state === 'compatible') return 'success'
       if (state === 'incompatible' || state === 'error') return 'error'
@@ -473,17 +813,22 @@ window.__ModuleLoader__.load({
     function planLabel(plan, t) {
       if (plan === 'will-stop') return t('plugin.plan.willStop')
       if (plan === 'already-stopped') return t('plugin.plan.alreadyStopped')
+      if (plan === 'keep-trusted') return t('plugin.plan.keepTrusted')
+      if (plan === 'keep-policy') return t('plugin.plan.keepPolicy')
+      if (plan === 'restart-pending') return t('plugin.plan.restartPending')
       return t('plugin.plan.keepSelf')
     }
 
     function pluginTone(plugin) {
-      if (plugin.lastAction && plugin.lastAction.kind === 'stop' && plugin.lastAction.status === 'failed') return 'error'
+      if (plugin.lastAction && (plugin.lastAction.kind === 'stop' || plugin.lastAction.kind === 'repair') && plugin.lastAction.status === 'failed') return 'error'
       if (plugin.compatibility.current.state === 'incompatible' || plugin.compatibility.current.state === 'error') return 'error'
       if (plugin.runtime.failedRows.length > 0) return 'error'
+      if (plugin.plan === 'keep-trusted') return 'warn'
       if (plugin.compatibility.target.state === 'incompatible') return 'warn'
       if (plugin.kind === 'self') return 'brand'
       if (plugin.recovery && plugin.recovery.lastError) return 'warn'
       if (plugin.plan === 'already-stopped') return 'neutral'
+      if (plugin.plan === 'keep-policy') return 'brand'
       return 'warn'
     }
 
@@ -663,13 +1008,15 @@ window.__ModuleLoader__.load({
     }
 
     function PluginRow(props) {
-      const { plugin, t } = props
+      const { plugin, t, busy, onStop } = props
       const tone = pluginTone(plugin)
       const current = plugin.compatibility.current
       const target = plugin.compatibility.target
       const isSelf = plugin.kind === 'self'
       const restartPending = plugin.restartPending || null
       const stopFailed = !!(plugin.lastAction && plugin.lastAction.kind === 'stop' && plugin.lastAction.status === 'failed')
+      const repairFailed = !!(plugin.lastAction && plugin.lastAction.kind === 'repair' && plugin.lastAction.status === 'failed')
+      const actionFailed = stopFailed || repairFailed
       const needsAttention = tone === 'error' || target.state === 'incompatible'
       const iconName = needsAttention ? 'alert' : isSelf ? 'shield' : plugin.plan === 'already-stopped' ? 'stop' : plugin.plan === 'will-stop' ? 'arrowUp' : 'checkCircle'
       const hints = []
@@ -680,6 +1027,11 @@ window.__ModuleLoader__.load({
       if (stopFailed) {
         hints.push(t('plugin.stopFailedNote', { reason: plugin.lastAction.reason || t('plugin.stopNotConfirmed') }))
       }
+      if (repairFailed) {
+        hints.push(t('plugin.repairFailedNote', { reason: plugin.lastAction.reason || t('plugin.stopNotConfirmed') }))
+      }
+      if (plugin.plan === 'keep-trusted') hints.push(t('plugin.trustedNote'))
+      else if (plugin.plan === 'keep-policy' && hasDeclaredConflictClient(plugin)) hints.push(t('plugin.policyNote'))
       if (plugin.recovery && plugin.recovery.pending && plugin.recovery.lastError) {
         hints.push(t('plugin.restoreFailedNote', { reason: plugin.recovery.lastError }))
       }
@@ -689,8 +1041,10 @@ window.__ModuleLoader__.load({
       const title = plugin.title || plugin.name
       const nameVisible = title !== plugin.name
       const source = plugin.source || ''
-      const planChipLabel = stopFailed
-        ? t('plugin.plan.stopFailed')
+      const planChipLabel = repairFailed
+        ? t('plugin.plan.repairFailed')
+        : stopFailed
+          ? t('plugin.plan.stopFailed')
         : plugin.plan === 'restart-pending'
           ? t('plugin.plan.savedEnabled')
           : plugin.plan === 'already-stopped'
@@ -698,17 +1052,23 @@ window.__ModuleLoader__.load({
               ? t('plugin.plan.guardStopped')
               : t('plugin.plan.preExistingStopped')
             : planLabel(plugin.plan, t)
-      const planChipTone = stopFailed
+      const planChipTone = actionFailed
         ? 'error'
         : plugin.plan === 'restart-pending'
           ? 'brand'
-          : plugin.plan === 'will-stop'
-            ? 'warn'
-            : plugin.plan === 'keep-self'
-              ? 'brand'
-              : plugin.recovery
+            : plugin.plan === 'will-stop'
+              ? 'warn'
+              : plugin.plan === 'keep-self'
                 ? 'brand'
-                : 'neutral'
+                : plugin.plan === 'keep-trusted'
+                  ? 'warn'
+                  : plugin.plan === 'keep-policy'
+                    ? (hasDeclaredConflictClient(plugin) ? 'warn' : 'brand')
+                : plugin.recovery
+                  ? 'brand'
+                  : 'neutral'
+      const canStopOne = !isSelf && ['will-stop', 'keep-trusted', 'keep-policy'].includes(plugin.plan) && typeof onStop === 'function'
+      const stopOneBusy = busy === `stop-one:${plugin.name}`
       return h(
         'article',
         { className: 'dug-plugin' },
@@ -739,6 +1099,20 @@ window.__ModuleLoader__.load({
           restartPending ? h(Chip, { tone: 'warn' }, t('plugin.plan.restartPending')) : null,
           h(Chip, { prefix: t('plugin.current'), tone: stateTone(current.state) }, stateLabel(current.state, t)),
           h(Chip, { prefix: t('plugin.target'), tone: stateTone(target.state) }, stateLabel(target.state, t)),
+          canStopOne
+            ? h(
+                'button',
+                {
+                  type: 'button',
+                  className: joinClasses('dug-button dug-button--small', plugin.plan !== 'will-stop' ? 'dug-button--warn' : ''),
+                  disabled: busy !== null,
+                  onClick: () => onStop(plugin.name),
+                  title: plugin.plan === 'will-stop' ? t('plugin.stopOne') : t('plugin.stopOneAnyway'),
+                },
+                stopOneBusy ? h(Spinner, { size: 12 }) : h(SmallIcon, { name: 'stop', size: 13 }),
+                stopOneBusy ? t('plugin.workingStopOne') : (plugin.plan === 'will-stop' ? t('plugin.stopOne') : t('plugin.stopOneAnyway')),
+              )
+            : null,
         ),
       )
     }
@@ -801,6 +1175,134 @@ window.__ModuleLoader__.load({
       )
     }
 
+    function GuardDialog(props) {
+      const { t, titleId, eyebrow, title, subtitle, onClose, busy, liveText } = props
+      const dialogRef = React.useRef(null)
+      const lastFocusRef = React.useRef(null)
+      const wasBusyRef = React.useRef(false)
+      const closeRef = React.useRef(onClose)
+      const busyRef = React.useRef(busy === true)
+      closeRef.current = onClose
+      busyRef.current = busy === true
+
+      React.useEffect(() => {
+        lastFocusRef.current = document.activeElement
+        const root = dialogRef.current
+        const timer = setTimeout(() => {
+          if (!root) return
+          const target = root.querySelector('[data-autofocus]') || root.querySelector(
+            'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
+          )
+          if (target && typeof target.focus === 'function') target.focus()
+        }, 0)
+        const onKeyDown = (event) => {
+          if (event.key === 'Escape') {
+            if (busyRef.current) return
+            event.preventDefault()
+            event.stopPropagation()
+            if (typeof closeRef.current === 'function') closeRef.current()
+            return
+          }
+          if (event.key !== 'Tab' || !root) return
+          const focusable = Array.from(root.querySelectorAll(
+            'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
+          )).filter((element) => element.getAttribute('aria-hidden') !== 'true')
+          if (focusable.length === 0) {
+            event.preventDefault()
+            if (typeof root.focus === 'function') root.focus()
+            return
+          }
+          const first = focusable[0]
+          const last = focusable[focusable.length - 1]
+          if (event.shiftKey && document.activeElement === first) {
+            event.preventDefault()
+            last.focus()
+          } else if (!event.shiftKey && document.activeElement === last) {
+            event.preventDefault()
+            first.focus()
+          }
+        }
+        window.addEventListener('keydown', onKeyDown, true)
+        return () => {
+          clearTimeout(timer)
+          window.removeEventListener('keydown', onKeyDown, true)
+          const previous = lastFocusRef.current
+          if (previous && typeof previous.focus === 'function') {
+            try {
+              previous.focus()
+            } catch {
+              // The trigger may have been replaced by a panel navigation.
+            }
+          }
+        }
+      }, [])
+
+      React.useEffect(() => {
+        if (busy !== true) {
+          if (!wasBusyRef.current) return
+          wasBusyRef.current = false
+          const root = dialogRef.current
+          if (!root) return
+          const active = document.activeElement
+          if (active && active !== document.body && root.contains(active)) return
+          const target = root.querySelector(
+            'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
+          )
+          if (target && typeof target.focus === 'function') target.focus()
+          return
+        }
+        wasBusyRef.current = true
+      }, [busy])
+
+      return h(
+        'div',
+        {
+          className: 'dug-modal-backdrop',
+          onClick: (event) => {
+            if (event.target === event.currentTarget && !busy && typeof onClose === 'function') onClose()
+          },
+        },
+        h(
+          'section',
+          {
+            className: 'dug-modal dug-modal--wide',
+            role: 'dialog',
+            'aria-modal': 'true',
+            'aria-labelledby': titleId,
+            'aria-busy': busy === true,
+            tabIndex: -1,
+            ref: dialogRef,
+          },
+          h('div', { className: 'dug-sr', role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true' }, busy === true ? (liveText || '') : ''),
+          h(
+            'header',
+            { className: 'dug-modal__head' },
+            h(
+              'div',
+              { className: 'dug-modal__headtext' },
+              h('p', { className: 'dug-eyebrow' }, eyebrow),
+              h('h2', { id: titleId, className: 'dug-modal__title' }, title),
+              subtitle ? h('p', { className: 'dug-modal__sub' }, subtitle) : null,
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'dug-modal__close',
+                disabled: busy === true,
+                onClick: onClose,
+                'aria-label': props.closeLabel,
+                title: props.closeLabel,
+              },
+              h(SmallIcon, { name: 'close', size: 17 }),
+            ),
+          ),
+          props.children,
+          props.footer ? h('footer', { className: 'dug-modal__foot' }, props.footer) : null,
+        ),
+      )
+    }
+
     function LoadingCard(props) {
       return h(
         'section',
@@ -823,9 +1325,35 @@ window.__ModuleLoader__.load({
       )
     }
 
+    function GuardBadge(props) {
+      const { ctx, wide } = props
+      const store = useGuardStore(ctx)
+      const raw = store.report && store.report.summary ? Number(store.report.summary.attentionCount) : 0
+      const count = Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0
+      if (count <= 0) return null
+      const language = activeLanguage(ctx)
+      const label = language === 'zh'
+        ? `${count} 项插件需要关注`
+        : `${count} plugin${count === 1 ? '' : 's'} need${count === 1 ? 's' : ''} attention`
+      if (wide === false) {
+        return h(
+          React.Fragment,
+          null,
+          h('span', { className: 'dug-badge dug-badge--rail', 'aria-hidden': 'true' }),
+          h('span', { className: 'dug-sr' }, label),
+        )
+      }
+      return h(
+        React.Fragment,
+        null,
+        h('span', { className: 'dug-badge', 'aria-hidden': 'true' }, count > 99 ? '99+' : String(count)),
+        h('span', { className: 'dug-sr' }, label),
+      )
+    }
+
     function GuardPage(props) {
       const { ctx } = props
-      const [report, setReport] = React.useState(null)
+      const [report, setReport] = React.useState(() => guardStore.report)
       const [busy, setBusy] = React.useState(null)
       const [notice, setNotice] = React.useState(null)
       const [fatalError, setFatalError] = React.useState(null)
@@ -835,6 +1363,13 @@ window.__ModuleLoader__.load({
       const [officialOpenBusy, setOfficialOpenBusy] = React.useState(false)
       const [closedOpen, setClosedOpen] = React.useState(false)
       const [closedNotice, setClosedNotice] = React.useState(null)
+      const [settingsOpen, setSettingsOpen] = React.useState(false)
+      const [settingsDraft, setSettingsDraft] = React.useState({ stopPolicy: 'strict', trustedBundles: [] })
+      const [settingsNotice, setSettingsNotice] = React.useState(null)
+      const [repairOpen, setRepairOpen] = React.useState(false)
+      const [updateChecks, setUpdateChecks] = React.useState(null)
+      const [repairNotice, setRepairNotice] = React.useState(null)
+      const [filter, setFilter] = React.useState('all')
       const [, bumpLocale] = React.useReducer((value) => value + 1, 0)
       const reportRef = React.useRef(null)
       const mountedRef = React.useRef(true)
@@ -852,6 +1387,21 @@ window.__ModuleLoader__.load({
           mountedRef.current = false
         }
       }, [])
+
+      React.useEffect(() => guardStore.subscribe(() => {
+        if (!mountedRef.current) return
+        const next = guardStore.report
+        if (!next) return
+        setReport((previous) => {
+          if (
+            previous &&
+            typeof previous.generatedAt === 'string' &&
+            typeof next.generatedAt === 'string' &&
+            next.generatedAt < previous.generatedAt
+          ) return previous
+          return next
+        })
+      }), [])
 
       React.useEffect(() => {
         if (!closedOpen) return undefined
@@ -961,6 +1511,7 @@ window.__ModuleLoader__.load({
           .then((state) => {
             if (mountedRef.current && state && typeof state === 'object') {
               setOfficial(state)
+              guardStore.setOfficial(state)
               setOfficialError(null)
             }
           })
@@ -980,6 +1531,7 @@ window.__ModuleLoader__.load({
         const apply = (state) => {
           if (cancelled || !state || typeof state !== 'object') return
           setOfficial(state)
+          guardStore.setOfficial(state)
           setOfficialError(null)
         }
         if (typeof currentBridge.subscribe === 'function') {
@@ -1016,6 +1568,12 @@ window.__ModuleLoader__.load({
         if (mountedRef.current) setBusy(value)
       }
 
+      const applyReport = (next) => {
+        if (!next) return
+        guardStore.setReport(next)
+        if (mountedRef.current) setReport(guardStore.report)
+      }
+
       const runScan = async (options) => {
         const { targetVersion, archive = false, silent = false } = options || {}
         if (busy !== null) return
@@ -1033,7 +1591,7 @@ window.__ModuleLoader__.load({
             archive,
           })
           if (!mountedRef.current) return
-          setReport(data.report)
+          applyReport(data.report)
           setFatalError(null)
         } catch (error) {
           if (!mountedRef.current) return
@@ -1134,7 +1692,7 @@ window.__ModuleLoader__.load({
             language,
           })
           if (!mountedRef.current) return
-          setReport(data.report)
+          applyReport(data.report)
           const action = data.action || {}
           const stopped = action.stopped ? action.stopped.length : 0
           const restart = action.restartPending ? action.restartPending.length : 0
@@ -1178,7 +1736,7 @@ window.__ModuleLoader__.load({
             language,
           })
           if (!mountedRef.current) return
-          setReport(data.report)
+          applyReport(data.report)
           const action = data.action || {}
           if (!action.upgradeReady) {
             setNotice({ tone: 'error', text: t('error.stopBlocked'), details: stopFailureDetails(action) })
@@ -1215,7 +1773,7 @@ window.__ModuleLoader__.load({
             language,
           })
           if (!mountedRef.current) return
-          setReport(data.report)
+          applyReport(data.report)
           const action = data.action || {}
           const restored = action.restored ? action.restored.length : 0
           const restart = action.restartPending ? action.restartPending.length : 0
@@ -1267,7 +1825,7 @@ window.__ModuleLoader__.load({
             language,
           })
           if (!mountedRef.current) return
-          setReport(data.report)
+          applyReport(data.report)
           const action = data.action || {}
           const opened = Array.isArray(action.opened) ? action.opened : []
           const restart = Array.isArray(action.restartPending) ? action.restartPending : []
@@ -1314,10 +1872,216 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const handleStopOne = async (name) => {
+        if (busy !== null || typeof name !== 'string' || name === '') return
+        setBusy(`stop-one:${name}`)
+        setNotice(null)
+        try {
+          const data = await apiRequest({
+            action: 'stop',
+            purpose: 'stop',
+            only: [name],
+            targetVersion: officialTarget || undefined,
+            language,
+          })
+          if (!mountedRef.current) return
+          applyReport(data.report)
+          const action = data.action || {}
+          const stopped = Array.isArray(action.stopped) ? action.stopped : []
+          const restart = Array.isArray(action.restartPending) ? action.restartPending : []
+          const failed = Array.isArray(action.failed) ? action.failed : []
+          if (failed.length > 0) {
+            const failure = failed.find((item) => item && item.name === name) || failed[0]
+            const reason = failure && failure.reason ? failure.reason : t('plugin.stopNotConfirmed')
+            setNotice({
+              tone: 'error',
+              text: t('notice.stopOneFailed', { name, reason }),
+              details: stopFailureDetails(action),
+            })
+            return
+          }
+          if (!stopped.includes(name) && !restart.includes(name)) {
+            setNotice({ tone: 'info', text: t('notice.stopOneNothing', { name }) })
+            return
+          }
+          const pieces = [t('notice.stoppedOne', { name })]
+          if (restart.includes(name)) pieces.push(t('notice.stoppedOneRestart'))
+          setNotice({ tone: 'success', text: pieces.join(' ') })
+        } catch (error) {
+          if (mountedRef.current) setNotice({ tone: 'error', text: ownErrorText(error, t) })
+        } finally {
+          if (mountedRef.current) setBusy(null)
+        }
+      }
+
+      const openSettingsDialog = () => {
+        if (busy !== null) return
+        const settings = report && report.settings ? report.settings : null
+        setSettingsDraft({
+          stopPolicy: settings && STOP_POLICY_OPTIONS.includes(settings.stopPolicy) ? settings.stopPolicy : 'strict',
+          trustedBundles: settings && Array.isArray(settings.trustedBundles) ? [...settings.trustedBundles] : [],
+        })
+        setSettingsNotice(null)
+        setSettingsOpen(true)
+      }
+
+      const closeSettingsDialog = () => {
+        if (busyRef.current !== null) return
+        setSettingsOpen(false)
+      }
+
+      const toggleTrustedDraft = (name) => {
+        setSettingsDraft((previous) => {
+          const has = previous.trustedBundles.includes(name)
+          return {
+            stopPolicy: previous.stopPolicy,
+            trustedBundles: has
+              ? previous.trustedBundles.filter((entry) => entry !== name)
+              : [...previous.trustedBundles, name],
+          }
+        })
+      }
+
+      const handleSaveSettings = async () => {
+        if (busy !== null) return
+        setBusy('save-settings')
+        setSettingsNotice(null)
+        setNotice(null)
+        try {
+          const data = await apiRequest({
+            action: 'settings',
+            stopPolicy: settingsDraft.stopPolicy,
+            trustedBundles: settingsDraft.trustedBundles,
+            targetVersion: officialTarget || undefined,
+            language,
+          })
+          if (!mountedRef.current) return
+          applyReport(data.report)
+          if (data.settings) {
+            setSettingsDraft({
+              stopPolicy: data.settings.stopPolicy,
+              trustedBundles: Array.isArray(data.settings.trustedBundles) ? [...data.settings.trustedBundles] : [],
+            })
+          }
+          setSettingsOpen(false)
+          setNotice({ tone: 'success', text: t('notice.settingsSaved') })
+        } catch (error) {
+          if (mountedRef.current) {
+            const next = { tone: 'error', text: ownErrorText(error, t) }
+            setSettingsNotice(next)
+          }
+        } finally {
+          if (mountedRef.current) setBusy(null)
+        }
+      }
+
+      const fetchUpdateChecks = async () => {
+        const data = await apiRequest({
+          action: 'checkUpdates',
+          targetVersion: officialTarget || undefined,
+          language,
+        })
+        return {
+          checks: Array.isArray(data.checks) ? data.checks : [],
+          checkedAt: data.checkedAt || null,
+          runtimeVersion: data.runtimeVersion || null,
+        }
+      }
+
+      const performUpdateCheck = async () => {
+        if (busy !== null) return
+        setBusy('check-updates')
+        setRepairNotice(null)
+        try {
+          const data = await fetchUpdateChecks()
+          if (mountedRef.current) setUpdateChecks(data)
+        } catch (error) {
+          if (mountedRef.current) {
+            setUpdateChecks(null)
+            setRepairNotice({ tone: 'error', text: ownErrorText(error, t) })
+          }
+        } finally {
+          if (mountedRef.current) setBusy(null)
+        }
+      }
+
+      const openRepairDialog = () => {
+        if (busy !== null) return
+        setRepairOpen(true)
+        setUpdateChecks(null)
+        setRepairNotice(null)
+        void performUpdateCheck()
+      }
+
+      const closeRepairDialog = () => {
+        if (busyRef.current !== null) return
+        setRepairOpen(false)
+      }
+
+      const handleRepairPlugins = async (names) => {
+        if (busy !== null) return
+        const requested = Array.isArray(names) && names.length > 0 ? names : null
+        const busyKey = requested && requested.length === 1 ? `repair-one:${requested[0]}` : 'repair-all'
+        setBusy(busyKey)
+        setNotice(null)
+        setRepairNotice(null)
+        try {
+          const data = await apiRequest({
+            action: 'repair',
+            names: requested || undefined,
+            targetVersion: officialTarget || undefined,
+            language,
+          })
+          if (!mountedRef.current) return
+          applyReport(data.report)
+          const action = data.action || {}
+          const updated = Array.isArray(action.updated) ? action.updated : []
+          const opened = Array.isArray(action.opened) ? action.opened : []
+          const restart = Array.isArray(action.restartPending) ? action.restartPending : []
+          const failed = Array.isArray(action.failed) ? action.failed : []
+          const details = failed
+            .filter((failure) => failure && typeof failure.name === 'string')
+            .map((failure) => `${failure.name} — ${failure.reason || t('plugin.stopNotConfirmed')}`)
+          let next = { tone: 'info', text: t('notice.repairNothing'), details: [] }
+          if (failed.length > 0) {
+            next = {
+              tone: 'error',
+              text: updated.length > 0
+                ? t('notice.repairPartial', { updated: updated.length, failed: failed.length })
+                : t('notice.repairFailed', { failed: failed.length }),
+              details,
+            }
+          } else if (updated.length > 0) {
+            let text = t('notice.repairDone', {
+              updated: updated.length,
+              opened: opened.length + restart.length + (Array.isArray(action.alreadyOpen) ? action.alreadyOpen.length : 0),
+            })
+            if (restart.length > 0) text = `${text} ${t('notice.repairRestart', { count: restart.length })}`
+            next = { tone: 'success', text, details: [] }
+          }
+          setNotice(next)
+          setRepairNotice(next)
+          try {
+            const checks = await fetchUpdateChecks()
+            if (mountedRef.current) setUpdateChecks(checks)
+          } catch {
+            // Keep the previous check list; the updated report and notice remain authoritative.
+          }
+        } catch (error) {
+          if (mountedRef.current) {
+            const next = { tone: 'error', text: ownErrorText(error, t) }
+            setNotice(next)
+            setRepairNotice(next)
+          }
+        } finally {
+          if (mountedRef.current) setBusy(null)
+        }
+      }
+
       const handleCopy = async () => {
         if (!report || !report.markdown) return
         try {
-          await navigator.clipboard.writeText(report.markdown)
+          await navigator.clipboard.writeText(report.redactedMarkdown || report.markdown)
           if (mountedRef.current) setNotice({ tone: 'success', text: t('notice.copied') })
         } catch {
           if (mountedRef.current) setNotice({ tone: 'error', text: t('error.copy') })
@@ -1355,6 +2119,32 @@ window.__ModuleLoader__.load({
       const closedRiskyCount = closedPlugins.filter(
         (plugin) => plugin.compatibility.current.state !== 'compatible',
       ).length
+      const selectedFilter = REPORT_FILTERS.includes(filter) ? filter : 'all'
+      const filterCounts = {
+        all: report ? report.plugins.length : 0,
+        conflict: report ? report.plugins.filter((plugin) => matchesReportFilter(plugin, 'conflict')).length : 0,
+        pending: report ? report.plugins.filter((plugin) => matchesReportFilter(plugin, 'pending')).length : 0,
+        closed: closedPlugins.length,
+      }
+      const visiblePlugins = report ? report.plugins.filter((plugin) => matchesReportFilter(plugin, selectedFilter)) : []
+      const settingsCandidates = report
+        ? report.plugins.filter((plugin) => plugin.kind === 'third-party')
+        : []
+      const settingsBusy = busy === 'save-settings'
+      const settingsLiveText = settingsBusy
+        ? t('settings.saving')
+        : settingsNotice ? settingsNotice.text : ''
+      const checkUpdatesBusy = busy === 'check-updates'
+      const repairBusy = checkUpdatesBusy ||
+        busy === 'repair-all' ||
+        (typeof busy === 'string' && busy.startsWith('repair-one:'))
+      const repairLiveText = repairBusy
+        ? (checkUpdatesBusy ? t('repair.checkBusy') : t('repair.workingRepair'))
+        : repairNotice ? repairNotice.text : ''
+      const updateChecksList = updateChecks && Array.isArray(updateChecks.checks) ? updateChecks.checks : []
+      const updateCheckByName = new Map(updateChecksList.map((check) => [check.name, check]))
+      const repairAvailableChecks = updateChecksList.filter((check) => check.status === 'update-available')
+      const anyDialogOpen = closedOpen || settingsOpen || repairOpen
       const enableBusy = typeof busy === 'string' && (busy === 'enable-all' || busy.startsWith('enable-one:'))
       const closedLiveText = enableBusy ? t('closed.workingStatus') : closedNotice ? closedNotice.text : ''
       const checkLabel = officialOpenBusy
@@ -1408,6 +2198,16 @@ window.__ModuleLoader__.load({
             ),
           )
         }
+        if ((report.summary.keptByPolicy || 0) > 0) {
+          actionHints.push(
+            h('p', { className: 'dug-actions-hint dug-actions-hint--warn', key: 'kept-policy-hint' },
+              t('report.keptNote', {
+                count: report.summary.keptByPolicy,
+                trusted: report.summary.trustedKept || 0,
+              }),
+            ),
+          )
+        }
       }
       const upgradeButton = (primary) =>
         h(
@@ -1444,7 +2244,7 @@ window.__ModuleLoader__.load({
 
       return h(
         'div',
-        { className: joinClasses('dug-page', closedOpen && 'dug-page--modal'), 'aria-busy': busy === 'scan' },
+        { className: joinClasses('dug-page', anyDialogOpen && 'dug-page--modal'), 'aria-busy': busy !== null },
         h('style', null, CSS),
         h(
           'div',
@@ -1466,6 +2266,32 @@ window.__ModuleLoader__.load({
             h(
               'div',
               { className: 'dug-header-actions' },
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dug-button dug-button--quiet',
+                  disabled: busy !== null || !report,
+                  onClick: openSettingsDialog,
+                  title: t('action.settings'),
+                },
+                h(SmallIcon, { name: 'shield', size: 15 }),
+                t('action.settings'),
+              ),
+              report && closedPlugins.length > 0
+                ? h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'dug-button',
+                      disabled: busy !== null,
+                      onClick: openRepairDialog,
+                      title: t('action.repair', { count: closedPlugins.length }),
+                    },
+                    h(SmallIcon, { name: 'download', size: 15 }),
+                    t('action.repair', { count: closedPlugins.length }),
+                  )
+                : null,
               report
                 ? h(
                     'button',
@@ -1647,8 +2473,54 @@ window.__ModuleLoader__.load({
                     ),
                     h('span', { className: 'dug-report-meta' }, t('plugins.updatedAt', { time: timeText(report.generatedAt, language) })),
                   ),
+                  h(
+                    'div',
+                    { className: 'dug-report-tools' },
+                    h(
+                      'div',
+                      { className: 'dug-report-policy' },
+                      h(SmallIcon, { name: 'shield', size: 14 }),
+                      h('span', null, `${t('settings.policyTitle')} · ${t(`settings.policy.${report.settings && STOP_POLICY_OPTIONS.includes(report.settings.stopPolicy) ? report.settings.stopPolicy : 'strict'}.title`)}`),
+                    ),
+                    h(
+                      'div',
+                      { className: 'dug-report-filters', role: 'group', 'aria-label': t('report.filterLabel') },
+                      REPORT_FILTERS.map((key) =>
+                        h(
+                          'button',
+                          {
+                            key,
+                            type: 'button',
+                            className: joinClasses('dug-filter', selectedFilter === key && 'dug-filter--active'),
+                            'aria-pressed': selectedFilter === key,
+                            onClick: () => setFilter(key),
+                          },
+                          `${t(`report.filter.${key}`)} ${filterCounts[key] || 0}`,
+                        ),
+                      ),
+                    ),
+                  ),
                   report.plugins.length > 0
-                    ? h('div', { className: 'dug-plugin-list' }, report.plugins.map((plugin) => h(PluginRow, { plugin, t, key: plugin.name })))
+                    ? visiblePlugins.length > 0
+                      ? h(
+                          'div',
+                          { className: 'dug-plugin-list' },
+                          visiblePlugins.map((plugin) =>
+                            h(PluginRow, {
+                              plugin,
+                              t,
+                              busy,
+                              onStop: (name) => void handleStopOne(name),
+                              key: plugin.name,
+                            }),
+                          ),
+                        )
+                      : h(
+                          'div',
+                          { className: 'dug-empty' },
+                          h('div', { className: 'dug-state-card__icon', 'aria-hidden': 'true' }, h(SmallIcon, { name: 'shield', size: 22 })),
+                          h('p', null, t('report.filter.empty')),
+                        )
                     : h('div', { className: 'dug-empty' },
                         h('div', { className: 'dug-state-card__icon', 'aria-hidden': 'true' }, h(SmallIcon, { name: 'shield', size: 22 })),
                         h('p', null, t('plugins.empty')),
@@ -1678,6 +2550,337 @@ window.__ModuleLoader__.load({
               )
             : null,
         ),
+        settingsOpen && report
+          ? h(
+              GuardDialog,
+              {
+                t,
+                titleId: 'dug-settings-title',
+                eyebrow: t('settings.eyebrow'),
+                title: t('settings.title'),
+                subtitle: t('settings.subtitle'),
+                closeLabel: t('settings.close'),
+                onClose: closeSettingsDialog,
+                busy: settingsBusy,
+                liveText: settingsLiveText,
+                footer: h(
+                  React.Fragment,
+                  null,
+                  h('p', { className: 'dug-modal__foot-note' }, t('settings.note')),
+                  h(
+                    'div',
+                    { className: 'dug-dialog-actions' },
+                    h(
+                      'button',
+                      { type: 'button', className: 'dug-button', disabled: settingsBusy, onClick: closeSettingsDialog },
+                      t('closed.close'),
+                    ),
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'dug-button dug-button--primary',
+                        disabled: settingsBusy,
+                        onClick: () => void handleSaveSettings(),
+                      },
+                      settingsBusy ? h(Spinner, { size: 14 }) : h(SmallIcon, { name: 'checkCircle', size: 15 }),
+                      settingsBusy ? t('settings.saving') : t('settings.save'),
+                    ),
+                  ),
+                ),
+              },
+              h(
+                'div',
+                { className: 'dug-modal__body dug-settings-body' },
+                settingsNotice
+                  ? h('div', { className: 'dug-settings-notice' }, h(Notice, { tone: settingsNotice.tone }, settingsNotice.text))
+                  : null,
+                h(
+                  'fieldset',
+                  { className: 'dug-policy-set' },
+                  h('legend', { className: 'dug-settings-label' }, t('settings.policyTitle')),
+                  STOP_POLICY_OPTIONS.map((value) => {
+                    const checked = settingsDraft.stopPolicy === value
+                    return h(
+                      'label',
+                      { key: value, className: joinClasses('dug-policy-option', checked && 'dug-policy-option--selected') },
+                      h('input', {
+                        type: 'radio',
+                        name: 'dug-stop-policy',
+                        value,
+                        checked,
+                        disabled: settingsBusy,
+                        'data-autofocus': checked ? 'true' : undefined,
+                        onChange: () => setSettingsDraft((previous) => ({
+                          stopPolicy: value,
+                          trustedBundles: previous.trustedBundles,
+                        })),
+                      }),
+                      h(
+                        'span',
+                        { className: 'dug-policy-option__copy' },
+                        h('span', { className: 'dug-policy-option__title' }, t(`settings.policy.${value}.title`)),
+                        h('span', { className: 'dug-policy-option__desc' }, t(`settings.policy.${value}.desc`)),
+                      ),
+                    )
+                  }),
+                ),
+                h(
+                  'fieldset',
+                  { className: 'dug-trust-set' },
+                  h('legend', { className: 'dug-settings-label' }, t('settings.trustTitle')),
+                  h('p', { className: 'dug-settings-desc' }, t('settings.trustDesc')),
+                  settingsCandidates.length === 0
+                    ? h('p', { className: 'dug-settings-empty' }, t('settings.trustEmpty'))
+                    : h(
+                        'div',
+                        { className: 'dug-trust-grid' },
+                        settingsCandidates.map((plugin) => {
+                          const checked = settingsDraft.trustedBundles.includes(plugin.name)
+                          return h(
+                            'label',
+                            { key: plugin.name, className: joinClasses('dug-trust-option', checked && 'dug-trust-option--selected') },
+                            h('input', {
+                              type: 'checkbox',
+                              checked,
+                              disabled: settingsBusy,
+                              onChange: () => toggleTrustedDraft(plugin.name),
+                            }),
+                            h(
+                              'span',
+                              { className: 'dug-trust-option__copy' },
+                              h('span', { className: 'dug-trust-option__title' }, plugin.title || plugin.name),
+                              h(
+                                'span',
+                                { className: 'dug-trust-option__meta' },
+                                `${plugin.version ? `v${plugin.version} · ` : ''}${plugin.name}`,
+                              ),
+                              hasDeclaredConflictClient(plugin)
+                                ? h('span', { className: 'dug-trust-option__risk' }, t('settings.trustRisk'))
+                                : null,
+                            ),
+                          )
+                        }),
+                      ),
+                ),
+                h(
+                  'div',
+                  { className: 'dug-modal__risk' },
+                  h(SmallIcon, { name: 'alert', size: 15 }),
+                  h('span', null, t('settings.warn')),
+                ),
+              ),
+            )
+          : null,
+        repairOpen && report
+          ? h(
+              GuardDialog,
+              {
+                t,
+                titleId: 'dug-repair-title',
+                eyebrow: t('repair.eyebrow'),
+                title: t('repair.title'),
+                subtitle: t('repair.subtitle'),
+                closeLabel: t('repair.close'),
+                onClose: closeRepairDialog,
+                busy: repairBusy,
+                liveText: repairLiveText,
+                footer: h(
+                  React.Fragment,
+                  null,
+                  h('p', { className: 'dug-modal__foot-note' }, t('repair.note')),
+                  h(
+                    'div',
+                    { className: 'dug-dialog-actions' },
+                    h(
+                      'button',
+                      { type: 'button', className: 'dug-button', disabled: repairBusy, onClick: closeRepairDialog },
+                      t('closed.close'),
+                    ),
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'dug-button',
+                        disabled: repairBusy || closedPlugins.length === 0,
+                        onClick: () => void performUpdateCheck(),
+                      },
+                      checkUpdatesBusy ? h(Spinner, { size: 14 }) : h(SmallIcon, { name: 'refresh', size: 15 }),
+                      checkUpdatesBusy ? t('repair.checking') : t('repair.recheck'),
+                    ),
+                  ),
+                ),
+              },
+              h(
+                'div',
+                { className: 'dug-modal__body dug-repair-body' },
+                repairNotice
+                  ? h('div', { className: 'dug-repair-notice' }, h(Notice, { tone: repairNotice.tone, details: repairNotice.details }, repairNotice.text))
+                  : null,
+                closedPlugins.length === 0
+                  ? h(
+                      'div',
+                      { className: 'dug-modal__empty' },
+                      h('div', { className: 'dug-state-card__icon', 'aria-hidden': 'true' }, h(SmallIcon, { name: 'shield', size: 22 })),
+                      h('p', { className: 'dug-modal__empty-title' }, t('repair.empty')),
+                    )
+                  : checkUpdatesBusy && !updateChecks
+                    ? h(
+                        'div',
+                        { className: 'dug-modal__empty dug-repair-loading', 'aria-busy': 'true' },
+                        h(Spinner, { size: 22 }),
+                        h('p', { className: 'dug-modal__empty-title' }, t('repair.checking')),
+                        h('p', { className: 'dug-modal__empty-detail' }, t('repair.checkingDetail')),
+                      )
+                    : h(
+                        React.Fragment,
+                        null,
+                        updateChecks
+                          ? h(
+                              'div',
+                              { className: 'dug-repair-bar' },
+                              h(
+                                'p',
+                                { className: 'dug-repair-summary' },
+                                t('repair.summary', {
+                                  closed: closedPlugins.length,
+                                  available: repairAvailableChecks.length,
+                                }),
+                              ),
+                              repairAvailableChecks.length > 0
+                                ? h(
+                                    'button',
+                                    {
+                                      type: 'button',
+                                      className: 'dug-button dug-button--primary',
+                                      disabled: repairBusy,
+                                      'data-autofocus': 'true',
+                                      onClick: () => void handleRepairPlugins(null),
+                                    },
+                                    busy === 'repair-all' ? h(Spinner, { size: 14 }) : h(SmallIcon, { name: 'download', size: 15 }),
+                                    busy === 'repair-all'
+                                      ? t('repair.workingRepair')
+                                      : t('repair.updateAll', { count: repairAvailableChecks.length }),
+                                  )
+                                : null,
+                            )
+                          : null,
+                        h(
+                          'div',
+                          { className: 'dug-repair-list' },
+                          closedPlugins.map((plugin) => {
+                            const check = updateCheckByName.get(plugin.name) || null
+                            const checkStatus = check ? check.status : (checkUpdatesBusy ? 'loading' : 'none')
+                            let statusLabel
+                            if (checkStatus === 'update-available') {
+                              statusLabel = t('repair.status.updateAvailable', {
+                                version: (check && (check.candidateVersion || check.latestVersion)) || '—',
+                              })
+                            } else if (checkStatus === 'up-to-date') {
+                              statusLabel = t('repair.status.upToDate')
+                            } else if (checkStatus === 'blocked') {
+                              statusLabel = t('repair.status.blocked')
+                            } else if (checkStatus === 'error') {
+                              statusLabel = t('repair.status.error')
+                            } else if (checkStatus === 'loading') {
+                              statusLabel = t('repair.checking')
+                            } else {
+                              statusLabel = t('repair.status.unavailable')
+                            }
+                            const statusTone = checkStatus === 'update-available'
+                              ? 'success'
+                              : checkStatus === 'error'
+                                ? 'error'
+                                : checkStatus === 'blocked' || checkStatus === 'unavailable'
+                                  ? 'warn'
+                                  : 'neutral'
+                            let statusDetail = ''
+                            if (check) {
+                              if (checkStatus === 'blocked') {
+                                statusDetail = check.reason ||
+                                  (check.latestVersion
+                                    ? t('repair.latestBlocked', { latest: check.latestVersion })
+                                    : t('repair.reasonUnavailable'))
+                              } else if (checkStatus === 'unavailable') {
+                                statusDetail = check.reason || t('repair.reasonUnavailable')
+                              } else if (checkStatus === 'error') {
+                                statusDetail = check.reason || t('repair.reasonError', { reason: '—' })
+                              } else if (checkStatus === 'update-available' && check.publishedAt) {
+                                statusDetail = timeText(check.publishedAt, language)
+                              }
+                            } else if (!checkUpdatesBusy) {
+                              statusDetail = t('repair.reasonUnavailable')
+                            }
+                            const oneBusy = busy === `repair-one:${plugin.name}`
+                            const canRepairOne = checkStatus === 'update-available' && !repairBusy
+                            const repairFailed = !!(plugin.lastAction && plugin.lastAction.kind === 'repair' && plugin.lastAction.status === 'failed')
+                            const title = plugin.title || plugin.name
+                            return h(
+                              'article',
+                              { className: 'dug-repair-row', key: plugin.name },
+                              h(
+                                'div',
+                                { className: 'dug-repair-row__main' },
+                                h(
+                                  'div',
+                                  { className: 'dug-repair-row__title-row' },
+                                  h('span', { className: 'dug-repair-row__title' }, title),
+                                  h(
+                                    Chip,
+                                    { prefix: t('plugin.current'), tone: stateTone(plugin.compatibility.current.state) },
+                                    stateLabel(plugin.compatibility.current.state, t),
+                                  ),
+                                ),
+                                h(
+                                  'div',
+                                  { className: 'dug-repair-row__meta' },
+                                  title !== plugin.name ? h('span', { className: 'dug-plugin__name' }, plugin.name) : null,
+                                  h('span', null, t('repair.installed', {
+                                    version: check && check.installedVersion
+                                      ? check.installedVersion
+                                      : (plugin.version || '—'),
+                                  })),
+                                ),
+                                h(
+                                  'div',
+                                  { className: 'dug-repair-row__status' },
+                                  h(Chip, { tone: statusTone }, statusLabel),
+                                  statusDetail ? h('span', { className: 'dug-repair-row__detail' }, statusDetail) : null,
+                                ),
+                                repairFailed
+                                  ? h('p', { className: 'dug-repair-row__hint' }, t('plugin.repairFailedNote', {
+                                      reason: plugin.lastAction.reason || t('plugin.stopNotConfirmed'),
+                                    }))
+                                  : null,
+                              ),
+                              h(
+                                'div',
+                                { className: 'dug-repair-row__action' },
+                                canRepairOne || oneBusy
+                                  ? h(
+                                      'button',
+                                      {
+                                        type: 'button',
+                                        className: 'dug-button dug-button--primary',
+                                        disabled: repairBusy,
+                                        onClick: () => void handleRepairPlugins([plugin.name]),
+                                      },
+                                      oneBusy ? h(Spinner, { size: 14 }) : h(SmallIcon, { name: 'download', size: 15 }),
+                                      oneBusy
+                                        ? t('repair.workingOne', { name: title })
+                                        : check && check.candidateVersion
+                                          ? t('repair.updateOne', { version: check.candidateVersion })
+                                          : t('repair.updateOneNoVersion'),
+                                    )
+                                  : null,
+                              ),
+                            )
+                          }),
+                        ),
+                      ),
+              ),
+            )
+          : null,
         closedOpen && report
           ? h(
               'div',
@@ -1823,6 +3026,9 @@ window.__ModuleLoader__.load({
       .dug-button--primary:hover:not(:disabled) { background:color-mix(in srgb, var(--dsw-alias-brand-primary) 87%, var(--dsw-alias-bg-base)); border-color:transparent; }
       .dug-button--quiet { background:transparent; border-color:transparent; color:var(--dsw-alias-label-secondary); }
       .dug-button--quiet:hover:not(:disabled) { background:color-mix(in srgb, var(--dsw-alias-label-primary) 6%, transparent); border-color:transparent; color:var(--dsw-alias-label-primary); }
+      .dug-button--small { min-height:28px; padding:0 8px; border-radius:7px; gap:5px; font-size:11px; }
+      .dug-button--warn { color:var(--dsw-alias-state-warn-primary); border-color:color-mix(in srgb, var(--dsw-alias-state-warn-primary) 32%, var(--dsw-alias-border-l1)); background:color-mix(in srgb, var(--dsw-alias-state-warn-primary) 7%, var(--dsw-alias-bg-layer-1)); }
+      .dug-button--warn:hover:not(:disabled) { background:color-mix(in srgb, var(--dsw-alias-state-warn-primary) 13%, var(--dsw-alias-bg-layer-1)); border-color:color-mix(in srgb, var(--dsw-alias-state-warn-primary) 46%, var(--dsw-alias-border-l1)); }
       .dug-card { border:1px solid var(--dsw-alias-border-l1); border-radius:16px; background:var(--dsw-alias-bg-layer-1); }
       .dug-grid { display:grid; grid-template-columns:minmax(0,1.35fr) minmax(264px,.8fr); gap:14px; align-items:stretch; }
       .dug-console { padding:21px 22px 22px; background:linear-gradient(142deg, color-mix(in srgb, var(--dsw-alias-brand-primary) 6%, var(--dsw-alias-bg-layer-1)) 0%, var(--dsw-alias-bg-layer-1) 54%); }
@@ -1865,6 +3071,7 @@ window.__ModuleLoader__.load({
       .dug-actions-main { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
       .dug-actions-hint { margin:0; font-size:11.5px; line-height:1.62; color:var(--dsw-alias-label-secondary); }
       .dug-actions-hint--accent { color:var(--dsw-alias-label-primary); }
+      .dug-actions-hint--warn { color:var(--dsw-alias-state-warn-primary); }
       .dug-notice { display:flex; align-items:flex-start; gap:9px; padding:11px 13px; border-radius:12px; border:1px solid var(--dsw-alias-border-l1); background:var(--dsw-alias-bg-layer-1); font-size:12px; line-height:1.6; color:var(--dsw-alias-label-primary); overflow-wrap:anywhere; }
       .dug-notice__icon { flex:none; display:inline-flex; margin-top:1px; color:var(--dsw-alias-label-secondary); }
       .dug-notice__body { min-width:0; display:flex; flex-direction:column; gap:6px; }
@@ -1883,6 +3090,15 @@ window.__ModuleLoader__.load({
       .dug-report-title { margin:0; font-size:17px; font-weight:620; letter-spacing:-0.01em; line-height:1.4; }
       .dug-report-sub { margin:5px 0 0; max-width:660px; font-size:11.5px; line-height:1.62; color:var(--dsw-alias-label-secondary); }
       .dug-report-meta { padding-top:2px; font-size:11px; line-height:1.5; color:var(--dsw-alias-label-secondary); white-space:nowrap; }
+      .dug-report-tools { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; }
+      .dug-report-policy { display:inline-flex; align-items:center; gap:6px; min-width:0; padding:5px 9px; border-radius:8px; border:1px solid var(--dsw-alias-border-l1); background:color-mix(in srgb, var(--dsw-alias-bg-base) 40%, transparent); font-size:11px; line-height:1.5; color:var(--dsw-alias-label-secondary); }
+      .dug-report-policy > svg { flex:none; color:var(--dsw-alias-brand-primary); }
+      .dug-report-policy > span { min-width:0; overflow-wrap:anywhere; }
+      .dug-report-filters { display:flex; align-items:center; gap:4px; flex-wrap:wrap; padding:3px; border-radius:10px; border:1px solid var(--dsw-alias-border-l1); background:color-mix(in srgb, var(--dsw-alias-bg-base) 40%, transparent); }
+      .dug-filter { min-height:27px; padding:0 9px; border:1px solid transparent; border-radius:7px; background:transparent; color:var(--dsw-alias-label-secondary); font:inherit; font-size:11px; font-weight:550; line-height:1.3; cursor:pointer; white-space:nowrap; }
+      .dug-filter:hover { color:var(--dsw-alias-label-primary); background:color-mix(in srgb, var(--dsw-alias-label-primary) 6%, transparent); }
+      .dug-filter:focus-visible { outline:2px solid color-mix(in srgb, var(--dsw-alias-brand-primary) 72%, transparent); outline-offset:1px; }
+      .dug-filter--active, .dug-filter--active:hover { color:var(--dsw-alias-brand-primary); background:color-mix(in srgb, var(--dsw-alias-brand-primary) 9%, var(--dsw-alias-bg-layer-1)); border-color:color-mix(in srgb, var(--dsw-alias-brand-primary) 20%, transparent); }
       .dug-plugin-list { display:flex; flex-direction:column; gap:8px; }
       .dug-plugin { display:grid; grid-template-columns:auto minmax(0,1fr) auto; align-items:start; gap:12px; padding:13px 14px; border:1px solid var(--dsw-alias-border-l1); border-radius:13px; background:color-mix(in srgb, var(--dsw-alias-bg-base) 26%, var(--dsw-alias-bg-layer-1)); transition:border-color .15s ease, background-color .15s ease; }
       .dug-plugin:hover { border-color:var(--dsw-alias-border-l2); }
@@ -1937,9 +3153,12 @@ window.__ModuleLoader__.load({
       .dug-notes ul { margin:9px 0 0; padding-left:18px; display:flex; flex-direction:column; gap:6px; }
       .dug-footline { margin:0; font-size:10.5px; line-height:1.55; color:var(--dsw-alias-label-secondary); }
       .dug-spinner { display:inline-block; flex:none; border-radius:999px; border:1.5px solid color-mix(in srgb, currentColor 24%, transparent); border-top-color:currentColor; animation:dug-spin .78s linear infinite; }
+      .dug-badge { display:inline-flex; align-items:center; justify-content:center; min-width:19px; height:19px; padding:0 5px; border-radius:999px; border:1px solid color-mix(in srgb, var(--dsw-alias-state-warn-primary) 34%, transparent); background:color-mix(in srgb, var(--dsw-alias-state-warn-primary) 13%, var(--dsw-alias-bg-layer-2)); color:var(--dsw-alias-state-warn-primary); font-size:10px; font-weight:700; line-height:1; font-variant-numeric:tabular-nums; letter-spacing:0; }
+      .dug-badge--rail { min-width:8px; width:8px; height:8px; padding:0; border-color:var(--dsw-alias-bg-layer-2); background:var(--dsw-alias-state-warn-primary); }
       .dug-page--modal { overflow:hidden; }
       .dug-modal-backdrop { position:fixed; inset:0; z-index:1000; display:flex; align-items:center; justify-content:center; padding:24px; background:color-mix(in srgb, var(--dsw-alias-bg-base) 70%, transparent); backdrop-filter:blur(3px); }
       .dug-modal { width:min(780px, 100%); max-height:min(86vh, 760px); display:flex; flex-direction:column; overflow:hidden; border:1px solid var(--dsw-alias-border-l2); border-radius:18px; background:var(--dsw-alias-bg-layer-1); color:var(--dsw-alias-label-primary); box-shadow:0 24px 72px color-mix(in srgb, var(--dsw-alias-bg-base) 55%, transparent); outline:none; }
+      .dug-modal--wide { width:min(860px, 100%); max-height:min(88vh, 800px); }
       .dug-modal__head { display:flex; align-items:flex-start; justify-content:space-between; gap:16px; padding:20px 22px 14px; border-bottom:1px solid var(--dsw-alias-border-l1); }
       .dug-modal__headtext { min-width:0; }
       .dug-modal__head .dug-eyebrow { margin-bottom:8px; }
@@ -1965,6 +3184,47 @@ window.__ModuleLoader__.load({
       .dug-modal__empty-detail { margin:0; font-size:12px; line-height:1.6; }
       .dug-modal__foot { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; padding:12px 22px 16px; border-top:1px solid var(--dsw-alias-border-l1); background:color-mix(in srgb, var(--dsw-alias-bg-base) 24%, transparent); }
       .dug-modal__foot-note { margin:0; flex:1 1 300px; font-size:10.5px; line-height:1.55; color:var(--dsw-alias-label-secondary); }
+      .dug-dialog-actions { display:flex; align-items:center; justify-content:flex-end; gap:8px; flex-wrap:wrap; flex:0 1 auto; }
+      .dug-settings-body, .dug-repair-body { display:flex; flex-direction:column; gap:14px; padding-top:16px; padding-bottom:14px; }
+      .dug-settings-notice, .dug-repair-notice { display:flex; flex-direction:column; }
+      .dug-settings-notice > .dug-notice, .dug-repair-notice > .dug-notice { width:100%; }
+      .dug-settings-label { display:block; padding:0; margin:0 0 8px; font-size:12px; font-weight:650; line-height:1.45; color:var(--dsw-alias-label-primary); }
+      .dug-policy-set, .dug-trust-set { margin:0; padding:0; border:0; min-width:0; }
+      .dug-policy-option { display:flex; align-items:flex-start; gap:10px; margin-top:6px; padding:10px 12px; border:1px solid var(--dsw-alias-border-l1); border-radius:11px; background:color-mix(in srgb, var(--dsw-alias-bg-base) 26%, var(--dsw-alias-bg-layer-1)); cursor:pointer; transition:border-color .15s ease, background-color .15s ease; }
+      .dug-policy-option:hover { border-color:var(--dsw-alias-border-l2); }
+      .dug-policy-option--selected { border-color:color-mix(in srgb, var(--dsw-alias-brand-primary) 38%, var(--dsw-alias-border-l1)); background:color-mix(in srgb, var(--dsw-alias-brand-primary) 5%, var(--dsw-alias-bg-layer-1)); }
+      .dug-policy-option:focus-within, .dug-trust-option:focus-within { outline:2px solid color-mix(in srgb, var(--dsw-alias-brand-primary) 60%, transparent); outline-offset:2px; }
+      .dug-policy-option input, .dug-trust-option input { margin:2px 0 0; flex:none; width:15px; height:15px; accent-color:var(--dsw-alias-brand-primary); cursor:pointer; }
+      .dug-policy-option input:disabled, .dug-trust-option input:disabled { cursor:not-allowed; }
+      .dug-policy-option__copy { display:flex; flex-direction:column; gap:3px; min-width:0; }
+      .dug-policy-option__title { font-size:12.5px; font-weight:600; line-height:1.5; }
+      .dug-policy-option__desc { font-size:11.5px; line-height:1.62; color:var(--dsw-alias-label-secondary); }
+      .dug-settings-desc { margin:0 0 9px; font-size:11.5px; line-height:1.62; color:var(--dsw-alias-label-secondary); }
+      .dug-settings-empty { margin:0; padding:12px; border:1px dashed var(--dsw-alias-border-l1); border-radius:10px; font-size:11.5px; line-height:1.6; color:var(--dsw-alias-label-secondary); }
+      .dug-trust-grid { display:grid; grid-template-columns:repeat(2, minmax(0,1fr)); gap:8px; }
+      .dug-trust-option { display:flex; align-items:flex-start; gap:9px; min-width:0; padding:10px 11px; border:1px solid var(--dsw-alias-border-l1); border-radius:11px; background:color-mix(in srgb, var(--dsw-alias-bg-base) 26%, var(--dsw-alias-bg-layer-1)); cursor:pointer; transition:border-color .15s ease, background-color .15s ease; }
+      .dug-trust-option:hover { border-color:var(--dsw-alias-border-l2); }
+      .dug-trust-option--selected { border-color:color-mix(in srgb, var(--dsw-alias-brand-primary) 38%, var(--dsw-alias-border-l1)); background:color-mix(in srgb, var(--dsw-alias-brand-primary) 5%, var(--dsw-alias-bg-layer-1)); }
+      .dug-trust-option__copy { display:flex; flex-direction:column; gap:2px; min-width:0; }
+      .dug-trust-option__title { font-size:12px; font-weight:600; line-height:1.45; overflow-wrap:anywhere; }
+      .dug-trust-option__meta { font-size:10.5px; line-height:1.5; font-family:ui-monospace,SFMono-Regular,Consolas,monospace; color:var(--dsw-alias-label-secondary); overflow-wrap:anywhere; }
+      .dug-trust-option__risk { display:inline-block; margin-top:2px; font-size:10.5px; font-weight:550; line-height:1.5; color:var(--dsw-alias-state-warn-primary); }
+      .dug-settings-body .dug-modal__risk { margin:2px 0 0; }
+      .dug-repair-bar { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; padding:11px 12px; border:1px solid var(--dsw-alias-border-l1); border-radius:11px; background:color-mix(in srgb, var(--dsw-alias-brand-primary) 4%, var(--dsw-alias-bg-base)); }
+      .dug-repair-summary { margin:0; flex:1 1 240px; font-size:11.5px; line-height:1.6; color:var(--dsw-alias-label-secondary); }
+      .dug-repair-list { display:flex; flex-direction:column; gap:8px; }
+      .dug-repair-row { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:12px; padding:13px 14px; border:1px solid var(--dsw-alias-border-l1); border-radius:13px; background:color-mix(in srgb, var(--dsw-alias-bg-base) 26%, var(--dsw-alias-bg-layer-1)); }
+      .dug-repair-row__main { min-width:0; display:flex; flex-direction:column; gap:4px; }
+      .dug-repair-row__title-row { display:flex; align-items:center; gap:7px; flex-wrap:wrap; }
+      .dug-repair-row__title { font-size:13px; font-weight:600; line-height:1.48; overflow-wrap:anywhere; }
+      .dug-repair-row__meta { display:flex; align-items:center; gap:4px 8px; flex-wrap:wrap; font-size:11px; line-height:1.5; color:var(--dsw-alias-label-secondary); }
+      .dug-repair-row__status { display:flex; align-items:center; gap:7px; flex-wrap:wrap; margin-top:2px; }
+      .dug-repair-row__status .dug-chip { white-space:normal; }
+      .dug-repair-row__detail { font-size:11px; line-height:1.55; color:var(--dsw-alias-label-secondary); overflow-wrap:anywhere; }
+      .dug-repair-row__hint { margin:2px 0 0; font-size:11px; line-height:1.58; color:var(--dsw-alias-state-error-primary); }
+      .dug-repair-row__action { display:flex; align-items:center; justify-content:flex-end; }
+      .dug-repair-row__action .dug-button { max-width:240px; padding-top:6px; padding-bottom:6px; white-space:normal; text-align:left; line-height:1.4; }
+      .dug-repair-loading { gap:10px; }
       .dug-sr { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0, 0, 0, 0); white-space:nowrap; border:0; }
       @keyframes dug-spin { to { transform:rotate(360deg); } }
       @keyframes dug-slide { 0% { transform:translateX(-110%); } 50% { transform:translateX(160%); } 100% { transform:translateX(310%); } }
@@ -1981,6 +3241,11 @@ window.__ModuleLoader__.load({
         .dug-modal__notice { padding-left:16px; padding-right:16px; }
         .dug-modal__risk { margin-left:16px; margin-right:16px; }
         .dug-modal__body { padding-left:16px; padding-right:16px; }
+        .dug-trust-grid { grid-template-columns:minmax(0,1fr); }
+        .dug-repair-row { grid-template-columns:minmax(0,1fr); align-items:start; }
+        .dug-repair-row__action { justify-content:flex-start; }
+        .dug-repair-row__action .dug-button { max-width:none; }
+        .dug-dialog-actions { width:100%; justify-content:flex-start; }
       }
       @media (max-width:480px) {
         .dug-inner { padding-left:14px; padding-right:14px; }
@@ -1996,10 +3261,16 @@ window.__ModuleLoader__.load({
         .dug-modal__bar .dug-button { width:100%; white-space:normal; padding-top:6px; padding-bottom:6px; text-align:center; line-height:1.4; }
         .dug-closed-row { grid-template-columns:minmax(0,1fr); align-items:start; }
         .dug-closed-row > .dug-button { justify-self:start; }
+        .dug-report-filters { width:100%; }
+        .dug-filter { flex:1 1 auto; }
+        .dug-repair-bar { align-items:stretch; }
+        .dug-repair-bar .dug-button { width:100%; white-space:normal; text-align:center; line-height:1.4; padding-top:6px; padding-bottom:6px; }
+        .dug-repair-row__action .dug-button { width:100%; max-width:none; justify-content:center; }
+        .dug-policy-option, .dug-trust-option { padding:10px; }
       }
       @media (prefers-reduced-motion:reduce) {
         .dug-spinner, .dug-progress--indeterminate .dug-progress__bar { animation:none; }
-        .dug-button, .dug-progress__bar { transition:none; }
+        .dug-button, .dug-progress__bar, .dug-policy-option, .dug-trust-option { transition:none; }
       }
     `
 
@@ -2011,6 +3282,14 @@ window.__ModuleLoader__.load({
       } catch {
         // The inline dictionary remains available if the locale registration fails.
       }
+      try {
+        ctx.effect(() => {
+          const monitor = startGuardMonitor(ctx)
+          return () => monitor.stop()
+        }, 'dsh-upgrade-guard: background status')
+      } catch {
+        // The panel still scans on open if the background monitor cannot start.
+      }
       ctx.slots.inject('sidebar.panellist', () =>
         ctx.slots.register(
           {
@@ -2020,6 +3299,18 @@ window.__ModuleLoader__.load({
             label: () => (activeLanguage(ctx) === 'zh' ? '升级护航' : 'Upgrade Guard'),
           },
           ShieldGlyph,
+        ),
+      )
+      ctx.slots.inject('sidebar.panellist.trailing', () =>
+        ctx.slots.register(
+          {
+            name: 'sidebar.panellist.trailing',
+            id: 'upgrade-guard',
+            order: 10,
+          },
+          function UpgradeGuardBadge(props) {
+            return h(GuardBadge, { ctx, wide: props.wide })
+          },
         ),
       )
       ctx.slots.inject('main', () =>

@@ -400,13 +400,17 @@ test('stop all disables every active third-party bundle, keeps the guard, and re
 test('only limits the stop to named third-party packages and rejects unknown or guard targets', async (t) => {
   const h = await makeHarness(t)
   const guard = h.guard()
-  const { action } = await guard.stopPlugins({ purpose: 'stop', only: ['good-plugin'], language: 'en' })
+  const { action, report } = await guard.stopPlugins({ purpose: 'stop', only: ['good-plugin'], language: 'en' })
   assert.deepEqual(action.stopped, ['good-plugin'])
   assert.equal(action.upgradeReady, false)
   assert.equal(h.state.bundles.find((bundle) => bundle.name === 'good-plugin').enabled, false)
   assert.equal(h.state.bundles.find((bundle) => bundle.name === 'breaking-plugin').enabled, true)
   assert.equal(h.state.bundles.find((bundle) => bundle.name === SELF_NAME).enabled, true)
   assert.deepEqual(action.remainingActive, ['breaking-plugin', 'bad-now', 'missing-manifest'])
+  // Other active plugins were not attempted and must not be labelled as failed stops.
+  assert.deepEqual(report.lastAction.failed, [])
+  assert.equal(report.plugins.find((plugin) => plugin.name === 'breaking-plugin').lastAction, null)
+  assert.equal(report.plugins.find((plugin) => plugin.name === 'breaking-plugin').plan, 'will-stop')
 
   await assert.rejects(
     () => guard.stopPlugins({ only: [SELF_NAME], language: 'en' }),
@@ -769,4 +773,308 @@ test('opening a bundle re-enables rows that a stale row-level override left disa
   const repaired = await halfOpen.guard().enablePlugins({ targetVersion: TARGET, language: 'en' })
   assert.deepEqual(repaired.action.opened.includes('stopped-plugin'), true)
   assert.equal(halfOpen.state.plugins.find((plugin) => plugin.moduleName === 'stopped-plugin').enabled, true)
+})
+
+function mockPluginUpdates(h, listings, updateResult = null) {
+  const updateCalls = []
+  h.pluginManager.listVersions = async (name) => listings[name] || { status: 'listed', versions: [] }
+  h.pluginManager.updateBundle = async (name, version) => {
+    updateCalls.push([name, version])
+    if (updateResult) return updateResult(name, version)
+    const bundle = h.state.bundles.find((candidate) => candidate.name === name)
+    if (!bundle) {
+      return {
+        changed: false,
+        application: 'failed',
+        error: { code: 'unknown-plugin', diagnostic: 'not installed' },
+      }
+    }
+    bundle.version = version
+    bundle.source = `${name}@${version}`
+    await writeJson(
+      path.join(h.profileDir, 'node_modules', ...name.split('/'), 'package.json'),
+      {
+        name,
+        version,
+        engines: { dsh: '>=0.4.0-rc.1 <1.0.0' },
+      },
+    )
+    return { changed: true, application: 'applied', stage: 'update', target: name, bundle: name }
+  }
+  return { updateCalls }
+}
+
+test('stop policy and trust list keep selected plugins; explicit only still stops one plugin', async (t) => {
+  const h = await makeHarness(t)
+  const guard = h.guard()
+  const policy = await guard.setSettings({
+    stopPolicy: 'conflicts',
+    trustedBundles: ['breaking-plugin'],
+    targetVersion: TARGET,
+    language: 'en',
+  })
+  assert.equal(policy.settings.stopPolicy, 'conflicts')
+  assert.deepEqual(policy.settings.trustedBundles, ['breaking-plugin'])
+  assert.equal(policy.report.summary.willStop, 2)
+  assert.equal(policy.report.summary.keptByPolicy, 2)
+  assert.equal(policy.report.summary.trustedKept, 1)
+  assert.equal(policy.report.summary.policyKept, 1)
+  assert.equal(policy.report.summary.targetIncompatibleKept, 1)
+  assert.equal(policy.report.summary.attentionCount, 3)
+  const good = policy.report.plugins.find((plugin) => plugin.name === 'good-plugin')
+  assert.equal(good.plan, 'keep-policy')
+  const breaking = policy.report.plugins.find((plugin) => plugin.name === 'breaking-plugin')
+  assert.equal(breaking.plan, 'keep-trusted')
+  assert.match(policy.report.verdict, /kept running by policy or trust/)
+  assert.match(policy.report.markdown, /Kept running by stop policy or trust list|Kept running by stop policy/)
+  const saved = JSON.parse(await fs.readFile(path.join(h.dataDir, 'settings.json'), 'utf8'))
+  assert.equal(saved.stopPolicy, 'conflicts')
+
+  const stopped = await guard.stopPlugins({ purpose: 'upgrade', targetVersion: TARGET, language: 'en' })
+  assert.equal(stopped.action.upgradeReady, true)
+  assert.deepEqual([...stopped.action.stopped].sort(), ['bad-now', 'missing-manifest'])
+  assert.deepEqual([...stopped.action.keptByPolicy].sort(), ['breaking-plugin', 'good-plugin'])
+  assert.equal(h.state.bundles.find((bundle) => bundle.name === 'good-plugin').enabled, true)
+  assert.equal(h.state.bundles.find((bundle) => bundle.name === 'breaking-plugin').enabled, true)
+  assert.equal(h.state.bundles.find((bundle) => bundle.name === 'bad-now').enabled, false)
+  assert.equal(stopped.report.summary.willStop, 0)
+  assert.equal(stopped.report.summary.trustedKept, 1)
+  assert.equal(stopped.report.summary.policyKept, 1)
+  // Two stopped plugins are pending restore; the trusted incompatible plugin still needs attention.
+  assert.equal(stopped.report.summary.attentionCount, 3)
+
+  const single = await makeHarness(t)
+  const singleGuard = single.guard()
+  const only = await singleGuard.stopPlugins({ only: ['good-plugin'], purpose: 'stop', language: 'en' })
+  assert.deepEqual(only.action.stopped, ['good-plugin'])
+  assert.equal(only.action.upgradeReady, false)
+  assert.equal(single.state.bundles.find((bundle) => bundle.name === 'breaking-plugin').enabled, true)
+  assert.equal(single.state.bundles.find((bundle) => bundle.name === 'good-plugin').enabled, false)
+
+  await assert.rejects(
+    () => guard.setSettings({ stopPolicy: 'whatever', language: 'en' }),
+    (error) => error instanceof GuardHttpError && error.status === 400,
+  )
+  await assert.rejects(
+    () => guard.setSettings({ trustedBundles: ['not-installed'], language: 'en' }),
+    (error) => error instanceof GuardHttpError && error.status === 400,
+  )
+  await assert.rejects(
+    () => guard.setSettings({ trustedBundles: [SELF_NAME], language: 'en' }),
+    (error) => error instanceof GuardHttpError && error.status === 400,
+  )
+})
+
+test('conflicts-and-undeclared policy stops undeclared plugins while conflicts policy keeps them', async (t) => {
+  const defs = defaultDefs()
+  defs.push({
+    name: 'undeclared-plugin',
+    version: '1.0.0',
+    enabled: true,
+    manifest: { name: 'undeclared-plugin', version: '1.0.0' },
+    rows: [{ rowId: 'undeclared-row', enabled: true, fiberPhase: 'active' }],
+  })
+  const h = await makeHarness(t, { defs })
+  const guard = h.guard()
+  const conflicts = await guard.setSettings({ stopPolicy: 'conflicts', targetVersion: TARGET, language: 'en' })
+  assert.equal(conflicts.report.plugins.find((plugin) => plugin.name === 'undeclared-plugin').plan, 'keep-policy')
+  assert.equal(conflicts.report.summary.willStop, 3)
+  const onlyExplicit = await guard.setSettings({
+    stopPolicy: 'conflicts-and-undeclared',
+    targetVersion: TARGET,
+    language: 'en',
+  })
+  assert.equal(onlyExplicit.report.plugins.find((plugin) => plugin.name === 'undeclared-plugin').plan, 'will-stop')
+  assert.equal(onlyExplicit.report.plugins.find((plugin) => plugin.name === 'good-plugin').plan, 'keep-policy')
+  assert.equal(onlyExplicit.report.summary.willStop, 4)
+  assert.equal(onlyExplicit.report.summary.keptByPolicy, 1)
+})
+
+test('redacted report copy removes local paths and settings remain visible', async (t) => {
+  const h = await makeHarness(t)
+  const guard = h.guard()
+  await guard.setSettings({ stopPolicy: 'conflicts', targetVersion: TARGET, language: 'en' })
+  const report = await guard.scan({ targetVersion: TARGET, language: 'en' })
+  assert.ok(report.markdown.includes(h.profileDir))
+  assert.ok(report.redactedMarkdown.includes('<local-path>'))
+  assert.equal(report.redactedMarkdown.includes(h.profileDir), false)
+  assert.equal(report.redactedMarkdown.includes(h.home), false)
+  assert.equal(report.redactedMarkdown.includes(h.dataDir), false)
+  assert.match(report.redactedMarkdown, /Stop policy: Declared conflicts and runtime failures only/)
+  const latest = JSON.parse(await fs.readFile(report.files.latestJson, 'utf8'))
+  assert.equal('markdown' in latest, false)
+  assert.equal('redactedMarkdown' in latest, false)
+  assert.equal(latest.settings.stopPolicy, 'conflicts')
+})
+
+test('update checks prefer stable compatible versions, and repair updates and opens the plugin', async (t) => {
+  const h = await makeHarness(t)
+  const updates = mockPluginUpdates(h, {
+    'stopped-plugin': {
+      status: 'listed',
+      versions: [
+        { version: '1.0.0' },
+        { version: '1.2.0', publishedAt: '2026-11-01T00:00:00.000Z' },
+        { version: '1.4.0-beta.1', prerelease: true },
+        { version: '2.0.0', incompatible: 'requires a newer DSH' },
+      ],
+    },
+  })
+  const guard = h.guard()
+  const checked = await guard.checkPluginUpdates({ language: 'en' })
+  assert.equal(checked.checks.length, 1)
+  const check = checked.checks[0]
+  assert.equal(check.name, 'stopped-plugin')
+  assert.equal(check.status, 'update-available')
+  assert.equal(check.candidateVersion, '1.2.0')
+  assert.equal(check.latestVersion, '2.0.0')
+  assert.deepEqual(updates.updateCalls, [])
+
+  const repaired = await guard.repairPlugins({ targetVersion: TARGET, language: 'en' })
+  assert.deepEqual(updates.updateCalls, [['stopped-plugin', '1.2.0']])
+  assert.deepEqual(repaired.action.updated.map((item) => [item.name, item.version]), [['stopped-plugin', '1.2.0']])
+  assert.deepEqual(repaired.action.opened, ['stopped-plugin'])
+  assert.deepEqual(repaired.action.failed, [])
+  assert.equal(h.state.bundles.find((bundle) => bundle.name === 'stopped-plugin').enabled, true)
+  assert.equal(h.state.bundles.find((bundle) => bundle.name === 'stopped-plugin').version, '1.2.0')
+  assert.equal(repaired.report.lastAction.kind, 'repair')
+  assert.match(repaired.report.markdown, /Updated: stopped-plugin@1\.2\.0/)
+})
+
+test('update checks never treat an incompatible newer version as a repair candidate', async (t) => {
+  const h = await makeHarness(t)
+  const updates = mockPluginUpdates(h, {
+    'stopped-plugin': {
+      status: 'listed',
+      versions: [
+        { version: '1.0.0' },
+        { version: '2.0.0', incompatible: 'requires DSH 0.5 or newer' },
+        { version: '3.0.0', deprecated: true },
+      ],
+    },
+  })
+  const guard = h.guard()
+  const checked = await guard.checkPluginUpdates({ names: ['stopped-plugin'], language: 'en' })
+  assert.equal(checked.checks[0].status, 'blocked')
+  assert.equal(checked.checks[0].candidateVersion, null)
+  assert.equal(checked.checks[0].latestVersion, '3.0.0')
+  assert.match(checked.checks[0].reason, /requires DSH 0.5/)
+  const repaired = await guard.repairPlugins({ language: 'en' })
+  assert.deepEqual(updates.updateCalls, [])
+  assert.deepEqual(repaired.action.updated, [])
+  assert.deepEqual(repaired.action.failed, [])
+  assert.equal(repaired.action.remainingClosed, 1)
+  assert.equal(h.state.bundles.find((bundle) => bundle.name === 'stopped-plugin').enabled, false)
+})
+
+test('a refused update stays closed and is reported as a repair failure, not a success', async (t) => {
+  const h = await makeHarness(t)
+  const updates = mockPluginUpdates(
+    h,
+    {
+      'stopped-plugin': {
+        status: 'listed',
+        versions: [{ version: '1.0.0' }, { version: '1.5.0' }],
+      },
+    },
+    () => ({
+      changed: false,
+      application: 'failed',
+      stage: 'update',
+      error: { code: 'incompatible-version', diagnostic: 'simulated refusal' },
+    }),
+  )
+  const guard = h.guard()
+  const repaired = await guard.repairPlugins({ language: 'en', targetVersion: TARGET })
+  assert.deepEqual(updates.updateCalls, [['stopped-plugin', '1.5.0']])
+  assert.deepEqual(repaired.action.updated, [])
+  assert.deepEqual(repaired.action.opened, [])
+  assert.equal(repaired.action.failed.length, 1)
+  assert.equal(repaired.action.failed[0].name, 'stopped-plugin')
+  assert.equal(repaired.action.failed[0].stage, 'update')
+  assert.equal(repaired.action.failed[0].reason, 'incompatible-version: simulated refusal')
+  assert.equal(h.state.bundles.find((bundle) => bundle.name === 'stopped-plugin').enabled, false)
+  const plugin = repaired.report.plugins.find((entry) => entry.name === 'stopped-plugin')
+  assert.equal(plugin.lastAction.kind, 'repair')
+  assert.equal(plugin.lastAction.status, 'failed')
+  assert.equal(repaired.report.lastAction.kind, 'repair')
+  assert.match(repaired.report.markdown, /Not completed: \*\*stopped-plugin\*\* — incompatible-version: simulated refusal/)
+})
+
+test('HTTP handler exposes settings, status, update checks and repair with input validation', async (t) => {
+  const h = await makeHarness(t)
+  const guard = h.guard()
+  mockPluginUpdates(h, {
+    'stopped-plugin': {
+      status: 'listed',
+      installed: '1.0.0',
+      registry: 'npm',
+      attempts: [],
+      versions: [
+        { version: '1.5.0', tags: ['latest'], prerelease: false, bundle: true },
+        { version: '2.0.0', tags: [], prerelease: false, bundle: true, incompatible: 'requires DSH >=0.6.0' },
+      ],
+    },
+  })
+  const server = http.createServer((request, response) => {
+    void handleApiRequest(request, response, guard)
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise((resolve) => server.close(resolve)))
+  const address = server.address()
+  const url = `http://127.0.0.1:${address.port}${API_PATH}`
+  const post = async (payload) => {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+    return { status: response.status, body: await response.json() }
+  }
+
+  assert.equal((await post({ action: 'settings', stopPolicy: 'unsafe', language: 'en' })).status, 400)
+  assert.equal((await post({ action: 'settings', stopPolicy: 'conflicts', trustedBundles: ['not-installed'], language: 'en' })).status, 400)
+  const settings = await post({
+    action: 'settings',
+    stopPolicy: 'conflicts',
+    trustedBundles: ['breaking-plugin'],
+    targetVersion: TARGET,
+    language: 'en',
+  })
+  assert.equal(settings.status, 200)
+  assert.equal(settings.body.ok, true)
+  assert.deepEqual(settings.body.settings, { stopPolicy: 'conflicts', trustedBundles: ['breaking-plugin'] })
+  assert.equal(settings.body.report.settings.stopPolicy, 'conflicts')
+  assert.equal(settings.body.report.summary.trustedKept, 1)
+
+  const status = await post({ action: 'status', targetVersion: TARGET, language: 'en' })
+  assert.equal(status.status, 200)
+  assert.deepEqual(status.body.report.settings, settings.body.settings)
+  assert.equal(status.body.report.files.archivedMarkdown, undefined)
+
+  assert.equal((await post({ action: 'stop', only: [], language: 'en' })).status, 400)
+
+  assert.equal((await post({ action: 'checkUpdates', names: [], language: 'en' })).status, 400)
+  const checks = await post({ action: 'checkUpdates', language: 'en' })
+  assert.equal(checks.status, 200)
+  assert.equal(checks.body.ok, true)
+  const check = checks.body.checks.find((item) => item.name === 'stopped-plugin')
+  assert.equal(check.status, 'update-available')
+  assert.equal(check.candidateVersion, '1.5.0')
+  assert.equal(check.latestVersion, '2.0.0')
+
+  assert.equal((await post({ action: 'repair', names: ['good-plugin'], language: 'en' })).status, 400)
+  const repaired = await post({
+    action: 'repair',
+    names: ['stopped-plugin'],
+    targetVersion: TARGET,
+    language: 'en',
+  })
+  assert.equal(repaired.status, 200)
+  assert.equal(repaired.body.ok, true)
+  assert.deepEqual(repaired.body.action.updated.map((item) => [item.name, item.version]), [['stopped-plugin', '1.5.0']])
+  assert.deepEqual(repaired.body.action.opened, ['stopped-plugin'])
+  assert.equal(repaired.body.report.lastAction.kind, 'repair')
+  assert.equal(h.state.bundles.find((bundle) => bundle.name === 'stopped-plugin').enabled, true)
+  assert.equal(h.state.bundles.find((bundle) => bundle.name === 'stopped-plugin').version, '1.5.0')
 })

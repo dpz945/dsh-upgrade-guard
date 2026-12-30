@@ -1,8 +1,8 @@
 {
   "name": "dsh-upgrade-guard",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "private": true,
-  "description": "Inspect local plugins before upgrading DSH, report declared compatibility, stop third-party plugins, and hand the upgrade to the official updater.",
+  "description": "Inspect local plugins before upgrading DSH, apply configurable stop policies and a trust list, hand the upgrade to the official updater, then check compatible updates and repair or restore closed plugins.",
   "license": "SEE LICENSE IN LICENSE",
   "keywords": [
     "dsh",

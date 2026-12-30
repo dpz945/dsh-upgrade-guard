@@ -4,6 +4,24 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [2.1.0] - 2026-12-30
+
+### Added
+
+- **Stop policies and trust list**: configure `strict` (default: all third-party plugins), `conflicts` (declared conflicts and runtime failures only), or `conflicts-and-undeclared` (keep only explicitly declared-compatible plugins), plus trusted bundles that automatic stops keep running. Settings persist in `settings.json`; single-plugin stops override the policy and trust list.
+- **Post-upgrade repair center**: check closed third-party plugins for newer compatible versions through `pluginManager.listVersions()`, skipping incompatible and deprecated releases and preferring stable releases, then update through `pluginManager.updateBundle()` and open only successfully updated plugins. Failures stay closed and are reported with reasons.
+- **Sidebar badge and background reminder**: register `sidebar.panellist.trailing`, share the latest report between the badge and panel, perform a lightweight background preflight, follow official updater events, and refresh status periodically.
+- **Single-plugin stop, report filters and redacted copy**: stop one plugin even when it is kept by policy or trust, filter by all/conflicts/pending/closed, and copy Markdown with local paths replaced by `<local-path>`.
+
+### Changed
+
+- Upgrade handoff readiness now treats plugins deliberately kept by the configured policy or trust list as a disclosed risk instead of a stop failure. Reports, Markdown and the UI keep those labels and warnings explicit.
+- The plugin description and metadata now cover policies, repair and background attention. README, English README and security notes describe the user-initiated delegate network behavior of version checks and updates.
+
+### Fixed
+
+- An explicit single-plugin stop no longer labels other untouched active plugins as failed stops in the report and last action. `upgradeReady` stays false while those plugins remain active.
+
 ## [2.0.0] - 2026-12-30
 
 ### Changed
@@ -28,3 +46,4 @@ All notable changes to this project are documented here. The format follows
 
 [1.0.0]: https://github.com/dpz945/dsh-upgrade-guard/releases/tag/v1.0.0
 [2.0.0]: https://github.com/dpz945/dsh-upgrade-guard/releases/tag/v2.0.0
+[2.1.0]: https://github.com/dpz945/dsh-upgrade-guard/releases/tag/v2.1.0

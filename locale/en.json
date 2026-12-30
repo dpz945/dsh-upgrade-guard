@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Upgrade Guard",
-    "description": "Check local plugins before upgrading DSH and get a compatibility report; stop all third-party plugins together and hand off to the official DSH updater, then restore plugins whose declarations accept the new version. Open Upgrade Guard from the left sidebar. Compatibility uses declared engines.dsh or DSH peerDependencies and does not prove runtime API compatibility. The official updater owns installation and final confirmation; one-click upgrading requires DSH Desktop."
+    "description": "Check local plugins before upgrading DSH and get a compatibility report; apply a stop policy (all third-party plugins by default) and trust list, then hand off to the official DSH updater. After upgrading, check compatible updates and repair or restore closed plugins; a sidebar badge highlights items needing attention from the background. Compatibility uses declared engines.dsh or DSH peerDependencies and does not prove runtime API compatibility. The official updater owns installation and final confirmation; one-click upgrading requires DSH Desktop."
   }
 }
